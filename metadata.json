@@ -1,0 +1,6 @@
+{
+  "name": "ChartroomERP",
+  "description": "Self-hosted business operating system for engineering, manufacturing, and hardware operations.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

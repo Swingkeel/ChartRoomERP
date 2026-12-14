@@ -1,0 +1,97 @@
+# ==============================================================================
+# ChartroomERP — Self-Hosted Docker Compose Stack
+# Target OS: Ubuntu Server 24.04 LTS
+#
+# Standard start (App + PostgreSQL):
+#   docker compose up -d --build
+#
+# Start with optional Redis cache & Nginx reverse proxy:
+#   docker compose --profile cache --profile proxy up -d --build
+# ==============================================================================
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: chartroom-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-chartroom_erp}
+      POSTGRES_USER: ${POSTGRES_USER:-chartroom}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./db/migrations:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "127.0.0.1:5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-chartroom} -d ${POSTGRES_DB:-chartroom_erp}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: chartroom-app
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      APP_URL: ${APP_URL:-http://localhost:3000}
+      SESSION_SECRET: ${SESSION_SECRET:-}
+      CHARTROOM_ADMIN_PASSCODE: ${CHARTROOM_ADMIN_PASSCODE:-}
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: ${POSTGRES_DB:-chartroom_erp}
+      POSTGRES_USER: ${POSTGRES_USER:-chartroom}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      DOCUMENT_STORAGE_PATH: /var/lib/chartroom/documents
+      LOCAL_DATA_DIR: /var/lib/chartroom/data
+      REDIS_URL: ${REDIS_URL:-}
+    volumes:
+      - document_storage:/var/lib/chartroom/documents
+      - app_data:/var/lib/chartroom/data
+    ports:
+      - "${APP_BIND_HOST:-0.0.0.0}:${APP_BIND_PORT:-3000}:3000"
+
+  redis:
+    image: redis:7-alpine
+    container_name: chartroom-redis
+    profiles: ["cache"]
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  nginx:
+    image: nginx:1.27-alpine
+    container_name: chartroom-nginx
+    profiles: ["proxy"]
+    restart: unless-stopped
+    depends_on:
+      - app
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./nginx/certs:/etc/nginx/certs:ro
+
+volumes:
+  postgres_data:
+    name: chartroom_postgres_data
+  document_storage:
+    name: chartroom_document_storage
+  app_data:
+    name: chartroom_app_data
+  redis_data:
+    name: chartroom_redis_data
