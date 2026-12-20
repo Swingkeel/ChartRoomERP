@@ -10,14 +10,16 @@ import {
 } from './src/server/auth.ts';
 import { ChartroomStore } from './src/server/store.ts';
 import {
+  detectLikelyInvertedCreditCardSigns,
   normalizeDateString,
   parseBankCsv,
   parseMoneyToCents,
+  parseOfxOrQfx,
   previewBankTransactions,
   type RawBankRow,
 } from './src/lib/bankEngine.ts';
 import { computeFinancialStatements } from './src/lib/financialEngine.ts';
-import type { Project, ProjectMilestone, ReleaseState, UserRole } from './src/shared/types.ts';
+import type { FinancialAccount, Project, ProjectMilestone, ReleaseState, UserRole } from './src/shared/types.ts';
 
 dotenv.config();
 
@@ -557,36 +559,119 @@ async function startServer() {
   });
 
   // ---------------------------------------------------------------------------
+  // Financial Accounts Routes
+  // ---------------------------------------------------------------------------
+  app.post('/api/v1/accounts', authenticateRequest, requireRoles(['admin', 'finance']), async (req: AuthenticatedRequest, res) => {
+    try {
+      const { name, accountType, institution, last4, balanceCents } = req.body ?? {};
+      const validTypes: FinancialAccount['accountType'][] = ['Checking', 'Savings', 'Credit Card', 'Asset', 'Liability'];
+      if (typeof name !== 'string' || name.trim().length < 2) {
+        res.status(400).json({ error: 'Account name is required.' });
+        return;
+      }
+      if (!validTypes.includes(accountType)) {
+        res.status(400).json({ error: 'Invalid account type.' });
+        return;
+      }
+      const account = await store.createFinancialAccount(
+        {
+          name: name.trim(),
+          accountType,
+          institution: String(institution || '').trim(),
+          last4: typeof last4 === 'string' ? last4 : '',
+          balanceCents: Number(balanceCents || 0),
+        },
+        req.authUser!.fullName,
+      );
+      res.status(201).json({ account });
+    } catch (error) {
+      res.status(400).json({ error: error instanceof Error ? error.message : 'Failed to create account.' });
+    }
+  });
+
+  app.patch('/api/v1/accounts/:id', authenticateRequest, requireRoles(['admin', 'finance']), async (req: AuthenticatedRequest, res) => {
+    try {
+      const { name, accountType, institution, last4, balanceCents } = req.body ?? {};
+      const validTypes: FinancialAccount['accountType'][] = ['Checking', 'Savings', 'Credit Card', 'Asset', 'Liability'];
+      if (typeof name !== 'string' || name.trim().length < 2) {
+        res.status(400).json({ error: 'Account name is required.' });
+        return;
+      }
+      if (!validTypes.includes(accountType)) {
+        res.status(400).json({ error: 'Invalid account type.' });
+        return;
+      }
+      const account = await store.updateFinancialAccount(
+        String(req.params.id),
+        {
+          name: name.trim(),
+          accountType,
+          institution: String(institution || '').trim(),
+          last4: typeof last4 === 'string' ? last4 : '',
+          balanceCents: Number(balanceCents || 0),
+        },
+        req.authUser!.fullName,
+      );
+      res.json({ account });
+    } catch (error) {
+      res.status(400).json({ error: error instanceof Error ? error.message : 'Failed to update account.' });
+    }
+  });
+
+  app.delete('/api/v1/accounts/:id', authenticateRequest, requireRoles(['admin', 'finance']), async (req: AuthenticatedRequest, res) => {
+    try {
+      await store.deleteFinancialAccount(String(req.params.id), req.authUser!.fullName);
+      res.json({ ok: true });
+    } catch (error) {
+      res.status(400).json({ error: error instanceof Error ? error.message : 'Failed to delete account.' });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
   // Bank Import Automation & Financials
   // ---------------------------------------------------------------------------
   app.post('/api/v1/bank-import/parse', authenticateRequest, requireRoles(['admin', 'finance']), async (req: AuthenticatedRequest, res) => {
     try {
-      const { fileName, csvText, fileBase64 } = req.body ?? {};
+      const { fileName, csvText, fileBase64, accountId, invertSigns } = req.body ?? {};
       const snapshot = await store.getWorkspaceSnapshot();
       let rawRows: RawBankRow[] = [];
+      let accountHintLast4: string | null = null;
+      let accountHintType: FinancialAccount['accountType'] | null = null;
 
+      const ext = String(fileName || '').toLowerCase();
       if (typeof csvText === 'string' && csvText.trim().length > 0) {
-        rawRows = parseBankCsv(csvText);
+        if (ext.endsWith('.ofx') || ext.endsWith('.qfx') || /<OFX>/i.test(csvText)) {
+          const parsedOfx = parseOfxOrQfx(csvText);
+          rawRows = parsedOfx.rows;
+          accountHintLast4 = parsedOfx.accountHintLast4;
+          accountHintType = parsedOfx.accountHintType;
+        } else {
+          rawRows = parseBankCsv(csvText);
+        }
       } else if (typeof fileBase64 === 'string' && fileBase64.length > 0) {
         const cleanB64 = fileBase64.replace(/^data:[^;]+;base64,/, '');
         const buffer = Buffer.from(cleanB64, 'base64');
-        const ext = String(fileName || '').toLowerCase();
         if (ext.endsWith('.xlsx') || ext.endsWith('.xls')) {
           const workbook = XLSX.read(buffer, { type: 'buffer' });
           const firstSheet = workbook.Sheets[workbook.SheetNames[0]];
           const sheetRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(firstSheet, { defval: '' });
           rawRows = sheetRows
-            .map((r) => {
+            .map<RawBankRow | null>((r) => {
               const keys = Object.keys(r);
               const dateKey = keys.find((k) => k.toLowerCase().includes('date'));
               const descKey = keys.find((k) => ['description', 'memo', 'payee', 'merchant', 'name'].some((x) => k.toLowerCase().includes(x)));
+              const txTypeKey = keys.find((k) => ['transaction', 'type', 'tx type'].includes(k.toLowerCase()));
               const amtKey = keys.find((k) => k.toLowerCase().includes('amount'));
               const debitKey = keys.find((k) => k.toLowerCase().includes('debit'));
               const creditKey = keys.find((k) => k.toLowerCase().includes('credit'));
               if (!dateKey || !descKey) return null;
+              const bankTxType = txTypeKey ? String(r[txTypeKey]).trim() : null;
               let amountCents = 0;
               if (amtKey) {
                 amountCents = parseMoneyToCents(String(r[amtKey]));
+                if (amountCents > 0 && bankTxType && /^(debit|withdrawal|sale|fee|charge)$/i.test(bankTxType)) {
+                  amountCents = -amountCents;
+                }
               } else {
                 const debit = debitKey ? Math.abs(parseMoneyToCents(String(r[debitKey]))) : 0;
                 const credit = creditKey ? Math.abs(parseMoneyToCents(String(r[creditKey]))) : 0;
@@ -596,19 +681,57 @@ async function startServer() {
                 txDate: normalizeDateString(String(r[dateKey])),
                 rawDescription: String(r[descKey]),
                 amountCents,
+                bankTransactionType: bankTxType,
               };
             })
             .filter((x): x is RawBankRow => x !== null && x.rawDescription.trim().length > 0);
         } else {
-          rawRows = parseBankCsv(buffer.toString('utf8'));
+          const decoded = buffer.toString('utf8');
+          if (ext.endsWith('.ofx') || ext.endsWith('.qfx') || /<OFX>/i.test(decoded)) {
+            const parsedOfx = parseOfxOrQfx(decoded);
+            rawRows = parsedOfx.rows;
+            accountHintLast4 = parsedOfx.accountHintLast4;
+            accountHintType = parsedOfx.accountHintType;
+          } else {
+            rawRows = parseBankCsv(decoded);
+          }
         }
       } else {
-        res.status(400).json({ error: 'Provide a CSV or Excel bank export file.' });
+        res.status(400).json({ error: 'Provide a CSV, Excel, OFX, or QFX bank export file.' });
         return;
       }
 
-      const preview = previewBankTransactions(rawRows, snapshot.rules, snapshot.transactions, snapshot.projects);
-      res.json({ rows: preview });
+      // Match suggested account by OFX last4 or filename hints
+      let suggestedAccountId: string | null = typeof accountId === 'string' && accountId ? accountId : null;
+      if (!suggestedAccountId && accountHintLast4) {
+        const byLast4 = snapshot.accounts.find((a) => a.last4 && a.last4 === accountHintLast4);
+        if (byLast4) suggestedAccountId = byLast4.id;
+      }
+      if (!suggestedAccountId && (accountHintType || /credit|card|visa|mc|amex/i.test(ext))) {
+        const desiredType = accountHintType ?? 'Credit Card';
+        const byType = snapshot.accounts.find((a) => a.accountType === desiredType);
+        if (byType) suggestedAccountId = byType.id;
+      }
+
+      const effectiveAccountId = (typeof accountId === 'string' && accountId) ? accountId : suggestedAccountId;
+      const effectiveAccount = snapshot.accounts.find((a) => a.id === effectiveAccountId);
+      const suggestedInvertSigns = detectLikelyInvertedCreditCardSigns(rawRows, effectiveAccount?.accountType ?? accountHintType ?? undefined);
+      const appliedInvertSigns = typeof invertSigns === 'boolean' ? invertSigns : suggestedInvertSigns;
+
+      const preview = previewBankTransactions(rawRows, snapshot.rules, snapshot.transactions, snapshot.projects, {
+        targetAccountId: effectiveAccountId,
+        accounts: snapshot.accounts,
+        invertSigns: appliedInvertSigns,
+      });
+
+      res.json({
+        rows: preview,
+        accountHintLast4,
+        accountHintType,
+        suggestedAccountId,
+        suggestedInvertSigns,
+        appliedInvertSigns,
+      });
     } catch (error) {
       res.status(400).json({ error: error instanceof Error ? error.message : 'Unable to parse bank export.' });
     }
@@ -634,31 +757,150 @@ async function startServer() {
     }
   });
 
+  app.delete('/api/v1/bank-imports/:id', authenticateRequest, requireRoles(['admin', 'finance']), async (req: AuthenticatedRequest, res) => {
+    try {
+      const result = await store.deleteBankImportBatch(String(req.params.id), req.authUser!.fullName);
+      res.json(result);
+    } catch (error) {
+      res.status(400).json({ error: error instanceof Error ? error.message : 'Failed to delete import batch.' });
+    }
+  });
+
+  app.post('/api/v1/rules', authenticateRequest, requireRoles(['admin', 'finance']), async (req: AuthenticatedRequest, res) => {
+    try {
+      const {
+        vendorPattern,
+        matchMode,
+        normalizedVendor,
+        category,
+        txType,
+        isTaxDeductible,
+        taxFlag,
+        accountId,
+        direction,
+        minAmountCents,
+        maxAmountCents,
+        projectId,
+        priority,
+        explanation,
+      } = req.body ?? {};
+      if (typeof vendorPattern !== 'string' || vendorPattern.trim().length < 1) {
+        res.status(400).json({ error: 'Match keyword or pattern is required.' });
+        return;
+      }
+      if (typeof category !== 'string' || category.trim().length < 1) {
+        res.status(400).json({ error: 'Category is required.' });
+        return;
+      }
+      const rule = await store.createRule(
+        {
+          vendorPattern: vendorPattern.trim(),
+          matchMode: matchMode || 'contains',
+          normalizedVendor: typeof normalizedVendor === 'string' && normalizedVendor.trim() ? normalizedVendor.trim() : vendorPattern.trim(),
+          category: category.trim(),
+          txType: txType || 'Expense',
+          isTaxDeductible: Boolean(isTaxDeductible),
+          taxFlag: taxFlag || 'Operating Expense',
+          accountId: accountId || null,
+          direction: direction || 'any',
+          minAmountCents: minAmountCents != null && minAmountCents !== '' ? Number(minAmountCents) : null,
+          maxAmountCents: maxAmountCents != null && maxAmountCents !== '' ? Number(maxAmountCents) : null,
+          projectId: projectId || null,
+          priority: priority != null ? Number(priority) : 150,
+          explanation: typeof explanation === 'string' ? explanation : '',
+        },
+        req.authUser!.fullName,
+      );
+      res.status(201).json({ rule });
+    } catch (error) {
+      res.status(400).json({ error: error instanceof Error ? error.message : 'Failed to create rule.' });
+    }
+  });
+
   app.patch('/api/v1/rules/:id', authenticateRequest, requireRoles(['admin', 'finance']), async (req: AuthenticatedRequest, res) => {
     try {
-      const { isActive } = req.body ?? {};
-      await store.toggleRuleActive(String(req.params.id), Boolean(isActive));
+      const rule = await store.updateRule(String(req.params.id), req.body ?? {}, req.authUser!.fullName);
+      res.json({ ok: true, rule });
+    } catch (error) {
+      res.status(400).json({ error: error instanceof Error ? error.message : 'Failed to update rule.' });
+    }
+  });
+
+  app.delete('/api/v1/rules/:id', authenticateRequest, requireRoles(['admin', 'finance']), async (req: AuthenticatedRequest, res) => {
+    try {
+      await store.deleteRule(String(req.params.id), req.authUser!.fullName);
       res.json({ ok: true });
-    } catch {
-      res.status(500).json({ error: 'Failed to update rule.' });
+    } catch (error) {
+      res.status(404).json({ error: error instanceof Error ? error.message : 'Rule not found.' });
+    }
+  });
+
+  app.post('/api/v1/rules/apply', authenticateRequest, requireRoles(['admin', 'finance']), async (req: AuthenticatedRequest, res) => {
+    try {
+      const result = await store.applyRulesToLedger(req.authUser!.fullName);
+      res.json(result);
+    } catch (error) {
+      res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to apply rules.' });
     }
   });
 
   app.patch('/api/v1/transactions/:id', authenticateRequest, requireRoles(['admin', 'finance']), async (req: AuthenticatedRequest, res) => {
     try {
-      const { category, taxFlag, isTaxDeductible } = req.body ?? {};
+      const { category, taxFlag, isTaxDeductible, txType, accountId, projectId } = req.body ?? {};
       await store.updateTransactionCategory(
         String(req.params.id),
         {
           category: String(category || 'General Operating'),
           taxFlag: taxFlag || 'Operating Expense',
           isTaxDeductible: Boolean(isTaxDeductible),
+          txType,
+          accountId,
+          projectId,
         },
         req.authUser!.fullName,
       );
       res.json({ ok: true });
-    } catch {
-      res.status(500).json({ error: 'Failed to update transaction.' });
+    } catch (error) {
+      res.status(400).json({ error: error instanceof Error ? error.message : 'Failed to update transaction.' });
+    }
+  });
+
+  app.delete('/api/v1/transactions/:id', authenticateRequest, requireRoles(['admin', 'finance']), async (req: AuthenticatedRequest, res) => {
+    try {
+      const result = await store.deleteTransactions([String(req.params.id)], req.authUser!.fullName);
+      res.json(result);
+    } catch (error) {
+      res.status(400).json({ error: error instanceof Error ? error.message : 'Failed to delete transaction.' });
+    }
+  });
+
+  app.post('/api/v1/transactions/bulk-delete', authenticateRequest, requireRoles(['admin', 'finance']), async (req: AuthenticatedRequest, res) => {
+    try {
+      const { ids } = req.body ?? {};
+      if (!Array.isArray(ids) || ids.length === 0) {
+        res.status(400).json({ error: 'Provide transaction IDs to delete.' });
+        return;
+      }
+      const result = await store.deleteTransactions(ids.map(String), req.authUser!.fullName);
+      res.json(result);
+    } catch (error) {
+      res.status(400).json({ error: error instanceof Error ? error.message : 'Failed to delete selected transactions.' });
+    }
+  });
+
+  app.post('/api/v1/transactions/reset', authenticateRequest, requireRoles(['admin', 'finance']), async (req: AuthenticatedRequest, res) => {
+    try {
+      const { resetAccountBalances, clearRules } = req.body ?? {};
+      const result = await store.resetLedgerTransactions(
+        {
+          resetAccountBalances: Boolean(resetAccountBalances),
+          clearRules: Boolean(clearRules),
+        },
+        req.authUser!.fullName,
+      );
+      res.json(result);
+    } catch (error) {
+      res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to reset ledger.' });
     }
   });
 

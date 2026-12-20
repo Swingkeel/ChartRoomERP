@@ -211,8 +211,53 @@ export const api = {
       body: JSON.stringify({ releaseState }),
     }),
 
-  parseBankFile: (body: { fileName: string; csvText?: string; fileBase64?: string }) =>
-    apiRequest<{ rows: ParsedBankRow[] }>('/api/v1/bank-import/parse', {
+  createAccount: (body: {
+    name: string;
+    accountType: 'Checking' | 'Savings' | 'Credit Card' | 'Asset' | 'Liability';
+    institution: string;
+    last4?: string;
+    balanceCents: number;
+  }) =>
+    apiRequest<{ account: import('../shared/types.ts').FinancialAccount }>('/api/v1/accounts', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+
+  updateAccount: (
+    accountId: string,
+    body: {
+      name: string;
+      accountType: 'Checking' | 'Savings' | 'Credit Card' | 'Asset' | 'Liability';
+      institution: string;
+      last4?: string;
+      balanceCents: number;
+    },
+  ) =>
+    apiRequest<{ account: import('../shared/types.ts').FinancialAccount }>(`/api/v1/accounts/${accountId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+
+  deleteAccount: (accountId: string) =>
+    apiRequest<{ ok: boolean }>(`/api/v1/accounts/${accountId}`, {
+      method: 'DELETE',
+    }),
+
+  parseBankFile: (body: {
+    fileName: string;
+    csvText?: string;
+    fileBase64?: string;
+    accountId?: string | null;
+    invertSigns?: boolean;
+  }) =>
+    apiRequest<{
+      rows: ParsedBankRow[];
+      accountHintLast4: string | null;
+      accountHintType: import('../shared/types.ts').FinancialAccount['accountType'] | null;
+      suggestedAccountId: string | null;
+      suggestedInvertSigns: boolean;
+      appliedInvertSigns: boolean;
+    }>('/api/v1/bank-import/parse', {
       method: 'POST',
       body: JSON.stringify(body),
     }),
@@ -233,12 +278,42 @@ export const api = {
       isRecurring: boolean;
       matchReason: string;
       matchedRuleId: string | null;
+      matchedTransferId?: string | null;
       projectId: string | null;
       dedupeHash: string;
       learnRule: boolean;
     }>;
   }) =>
-    apiRequest<{ importedCount: number; rulesLearnedCount: number }>('/api/v1/bank-import/commit', {
+    apiRequest<{ importedCount: number; rulesLearnedCount: number; transfersLinkedCount: number }>(
+      '/api/v1/bank-import/commit',
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      },
+    ),
+
+  deleteBankImportBatch: (importId: string) =>
+    apiRequest<{ deletedCount: number }>(`/api/v1/bank-imports/${importId}`, {
+      method: 'DELETE',
+    }),
+
+  createRule: (body: {
+    vendorPattern: string;
+    matchMode: NonNullable<import('../shared/types.ts').CategorizationRule['matchMode']>;
+    normalizedVendor: string;
+    category: string;
+    txType: Transaction['txType'];
+    isTaxDeductible: boolean;
+    taxFlag: Transaction['taxFlag'];
+    accountId?: string | null;
+    direction?: NonNullable<import('../shared/types.ts').CategorizationRule['direction']>;
+    minAmountCents?: number | null;
+    maxAmountCents?: number | null;
+    projectId?: string | null;
+    priority?: number;
+    explanation?: string;
+  }) =>
+    apiRequest<{ rule: import('../shared/types.ts').CategorizationRule }>('/api/v1/rules', {
       method: 'POST',
       body: JSON.stringify(body),
     }),
@@ -249,12 +324,71 @@ export const api = {
       body: JSON.stringify({ isActive }),
     }),
 
+  updateRule: (
+    ruleId: string,
+    body: Partial<{
+      isActive: boolean;
+      vendorPattern: string;
+      matchMode: NonNullable<import('../shared/types.ts').CategorizationRule['matchMode']>;
+      normalizedVendor: string;
+      category: string;
+      txType: Transaction['txType'];
+      isTaxDeductible: boolean;
+      taxFlag: Transaction['taxFlag'];
+      accountId: string | null;
+      direction: NonNullable<import('../shared/types.ts').CategorizationRule['direction']>;
+      minAmountCents: number | null;
+      maxAmountCents: number | null;
+      projectId: string | null;
+      priority: number;
+      explanation: string;
+    }>,
+  ) =>
+    apiRequest<{ ok: boolean; rule: import('../shared/types.ts').CategorizationRule }>(`/api/v1/rules/${ruleId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+
+  deleteRule: (ruleId: string) =>
+    apiRequest<{ ok: boolean }>(`/api/v1/rules/${ruleId}`, {
+      method: 'DELETE',
+    }),
+
+  applyRulesToLedger: () =>
+    apiRequest<{ updatedCount: number }>('/api/v1/rules/apply', {
+      method: 'POST',
+    }),
+
   updateTransaction: (
     txId: string,
-    body: { category: string; taxFlag: Transaction['taxFlag']; isTaxDeductible: boolean },
+    body: {
+      category: string;
+      taxFlag: Transaction['taxFlag'];
+      isTaxDeductible: boolean;
+      txType?: Transaction['txType'];
+      accountId?: string | null;
+      projectId?: string | null;
+    },
   ) =>
     apiRequest(`/api/v1/transactions/${txId}`, {
       method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+
+  deleteTransaction: (txId: string) =>
+    apiRequest<{ deletedCount: number }>(`/api/v1/transactions/${txId}`, {
+      method: 'DELETE',
+    }),
+
+  deleteTransactionsBulk: (ids: string[]) =>
+    apiRequest<{ deletedCount: number }>('/api/v1/transactions/bulk-delete', {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+    }),
+
+  resetTransactions: (body: { resetAccountBalances: boolean; clearRules: boolean }) =>
+    apiRequest<{ deletedCount: number }>('/api/v1/transactions/reset', {
+      method: 'POST',
       body: JSON.stringify(body),
     }),
 };

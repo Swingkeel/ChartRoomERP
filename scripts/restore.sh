@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# ChartroomERP — Restore Script (PostgreSQL + Document Storage)
+# ChartroomERP — Restore Script (PostgreSQL + All Data Volumes)
 # Usage: ./scripts/restore.sh /var/backups/chartroom-erp/20261214_023000Z
 # ==============================================================================
 
@@ -28,7 +28,7 @@ fi
 PG_USER="${POSTGRES_USER:-chartroom}"
 PG_DB="${POSTGRES_DB:-chartroom_erp}"
 DUMP_FILE="${BACKUP_DIR}/postgres_${PG_DB}.dump"
-DOCS_ARCHIVE="${BACKUP_DIR}/documents.tar.gz"
+ABS_BACKUP_DIR="$(cd "${BACKUP_DIR}" && pwd)"
 
 echo "Verifying backup checksums..."
 (
@@ -39,6 +39,15 @@ echo "Verifying backup checksums..."
 echo "Stopping application container to prevent writes during restore..."
 docker compose stop app
 
+echo "Ensuring PostgreSQL container is running..."
+docker compose up -d postgres
+for _ in $(seq 1 20); do
+  if docker compose exec -T postgres pg_isready -U "${PG_USER}" -d "${PG_DB}" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 1
+done
+
 echo "Restoring PostgreSQL database (${PG_DB})..."
 docker compose exec -T postgres pg_restore \
   -U "${PG_USER}" \
@@ -48,12 +57,23 @@ docker compose exec -T postgres pg_restore \
   --no-owner \
   < "${DUMP_FILE}"
 
-echo "Restoring Engineering Document Storage volume..."
-docker run --rm \
-  -v chartroom_document_storage:/target \
-  -v "$(cd "${BACKUP_DIR}" && pwd)":/backup:ro \
-  alpine:3.20 \
-  sh -c "rm -rf /target/* && tar -xzf /backup/documents.tar.gz -C /target"
+if [[ -f "${BACKUP_DIR}/documents.tar.gz" ]]; then
+  echo "Restoring Engineering Document Storage volume..."
+  docker run --rm \
+    -v chartroom_document_storage:/target \
+    -v "${ABS_BACKUP_DIR}":/backup:ro \
+    alpine:3.20 \
+    sh -c "rm -rf /target/* /target/.[!.]* /target/..?* 2>/dev/null || true; tar -xzf /backup/documents.tar.gz -C /target"
+fi
+
+if [[ -f "${BACKUP_DIR}/app_data.tar.gz" ]]; then
+  echo "Restoring App Data volume..."
+  docker run --rm \
+    -v chartroom_app_data:/target \
+    -v "${ABS_BACKUP_DIR}":/backup:ro \
+    alpine:3.20 \
+    sh -c "rm -rf /target/* /target/.[!.]* /target/..?* 2>/dev/null || true; tar -xzf /backup/app_data.tar.gz -C /target"
+fi
 
 echo "Starting application container and running forward migrations..."
 docker compose up -d app

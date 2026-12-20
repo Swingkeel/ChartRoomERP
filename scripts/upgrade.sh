@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # ChartroomERP — Zero-Data-Loss GitHub Upgrade Script
-# Backs up PostgreSQL + Document Storage, pulls latest code, rebuilds app only.
+# Backs up all persistent Docker volumes, pulls latest code (ignoring fileMode
+# noise from chmod +x), rebuilds stateless app, and verifies DB migrations.
 # Usage: ./scripts/upgrade.sh [BACKUP_ROOT_DIR]
 # ==============================================================================
 
@@ -38,39 +39,82 @@ if [[ ! -d ".git" ]]; then
   exit 1
 fi
 
-echo "[1/4] Creating verified backup in ${BACKUP_ROOT}..."
+# Guard against unexpected local tracked edits while ignoring chmod +x filemode diffs
+DIRTY_FILES="$(git -c core.fileMode=false status --porcelain --untracked-files=no)"
+if [[ -n "${DIRTY_FILES}" ]]; then
+  echo "Error: Local tracked file modifications detected in ${PROJECT_ROOT}:"
+  echo "${DIRTY_FILES}"
+  echo "Commit or stash your changes before running upgrade.sh so your edits are not lost."
+  exit 1
+fi
+
+echo "[1/5] Creating verified backup of all data volumes in ${BACKUP_ROOT}..."
 "${PROJECT_ROOT}/scripts/backup.sh" "${BACKUP_ROOT}"
+LATEST_BACKUP="$(find "${BACKUP_ROOT}" -mindepth 1 -maxdepth 1 -type d | sort | tail -n 1 || true)"
 
-echo "[2/4] Pulling latest commits from GitHub..."
-git pull --ff-only
+CURRENT_BRANCH="$(git rev-parse --abbrev-ref HEAD)"
+if [[ "${CURRENT_BRANCH}" == "HEAD" ]]; then
+  echo "Error: Repository is in detached HEAD state. Check out your main branch first (e.g., git checkout main)."
+  exit 1
+fi
 
-echo "[3/4] Rebuilding and restarting stateless ChartroomERP container..."
-docker compose up -d --build app
+echo "[2/5] Pulling latest commits from origin/${CURRENT_BRANCH}..."
+git fetch origin "${CURRENT_BRANCH}"
+git -c core.fileMode=false pull --ff-only origin "${CURRENT_BRANCH}"
+chmod +x "${PROJECT_ROOT}/scripts/"*.sh
 
-PORT_TO_CHECK="3000"
-BIND_TO_CHECK="127.0.0.1"
+echo "[3/5] Ensuring PostgreSQL is healthy before rebuilding app..."
+docker compose up -d postgres
+PG_USER="chartroom"
+PG_DB="chartroom_erp"
 if [[ -f ".env" ]]; then
   set -a
   # shellcheck disable=SC1091
   source ".env"
   set +a
-  PORT_TO_CHECK="${APP_BIND_PORT:-3000}"
-  if [[ -n "${APP_BIND_HOST:-}" && "${APP_BIND_HOST}" != "0.0.0.0" ]]; then
-    BIND_TO_CHECK="${APP_BIND_HOST}"
-  fi
+  PG_USER="${POSTGRES_USER:-chartroom}"
+  PG_DB="${POSTGRES_DB:-chartroom_erp}"
 fi
-
-echo "[4/4] Verifying application health..."
 for _ in $(seq 1 25); do
-  if command -v curl >/dev/null 2>&1 && curl -fsS "http://${BIND_TO_CHECK}:${PORT_TO_CHECK}/api/health" >/dev/null 2>&1; then
-    echo "Upgrade complete! ChartroomERP is healthy and running the latest version."
-    exit 0
-  elif command -v wget >/dev/null 2>&1 && wget -qO- "http://${BIND_TO_CHECK}:${PORT_TO_CHECK}/api/health" >/dev/null 2>&1; then
-    echo "Upgrade complete! ChartroomERP is healthy and running the latest version."
+  if docker compose exec -T postgres pg_isready -U "${PG_USER}" -d "${PG_DB}" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 2
+done
+
+echo "[4/5] Rebuilding and restarting stateless ChartroomERP container..."
+docker compose up -d --build app
+
+PORT_TO_CHECK="${APP_BIND_PORT:-3000}"
+BIND_TO_CHECK="127.0.0.1"
+if [[ -n "${APP_BIND_HOST:-}" && "${APP_BIND_HOST}" != "0.0.0.0" ]]; then
+  BIND_TO_CHECK="${APP_BIND_HOST}"
+fi
+HEALTH_URL="http://${BIND_TO_CHECK}:${PORT_TO_CHECK}/api/health"
+
+echo "[5/5] Verifying application health and schema migrations at ${HEALTH_URL}..."
+HEALTH_JSON=""
+for _ in $(seq 1 30); do
+  if command -v curl >/dev/null 2>&1; then
+    HEALTH_JSON="$(curl -fsS "${HEALTH_URL}" 2>/dev/null || true)"
+  elif command -v wget >/dev/null 2>&1; then
+    HEALTH_JSON="$(wget -qO- "${HEALTH_URL}" 2>/dev/null || true)"
+  fi
+  if [[ -n "${HEALTH_JSON}" ]] && [[ "${HEALTH_JSON}" == *'"status":"ok"'* ]]; then
+    echo "Upgrade complete! ChartroomERP is healthy."
+    echo "Health check: ${HEALTH_JSON}"
+    if [[ -n "${LATEST_BACKUP}" ]]; then
+      echo "Pre-upgrade backup saved at: ${LATEST_BACKUP}"
+      echo "If you ever need to roll back: ./scripts/restore.sh ${LATEST_BACKUP}"
+    fi
     exit 0
   fi
   sleep 2
 done
 
-echo "Warning: Container rebuilt, but health endpoint did not respond in 50s. Check: docker compose logs -f app"
+echo "Warning: Container rebuilt, but health endpoint did not report ready within 60s."
+echo "Inspect startup & migration logs with: docker compose logs -f app"
+if [[ -n "${LATEST_BACKUP}" ]]; then
+  echo "To restore your pre-upgrade snapshot: ./scripts/restore.sh ${LATEST_BACKUP}"
+fi
 exit 1

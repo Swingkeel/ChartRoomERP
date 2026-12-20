@@ -23,7 +23,31 @@ export function buildPgConfig() {
   };
 }
 
-export async function runPostgresMigrations(pool: Pool, migrationsDir = path.resolve(process.cwd(), 'db/migrations')): Promise<{ applied: string[]; skipped: string[] }> {
+export interface MigrationResult {
+  applied: string[];
+  skipped: string[];
+  latestMigration: string | null;
+  totalMigrations: number;
+}
+
+export function isTransientPgStartupError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const errObj = error as { code?: string; message?: string; errors?: unknown[] };
+  const code = errObj.code ?? '';
+  if (['57P03', '08001', '08006', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT', 'EAI_AGAIN'].includes(code)) {
+    return true;
+  }
+  if (Array.isArray(errObj.errors)) {
+    return errObj.errors.some((nested) => isTransientPgStartupError(nested));
+  }
+  const msg = (errObj.message ?? '').toLowerCase();
+  return msg.includes('starting up') || msg.includes('econnrefused') || msg.includes('connection terminated');
+}
+
+export async function runPostgresMigrations(
+  pool: Pick<Pool, 'query' | 'connect'>,
+  migrationsDir = path.resolve(process.cwd(), 'db/migrations'),
+): Promise<MigrationResult> {
   await pool.query(`
     CREATE TABLE IF NOT EXISTS schema_migrations (
       version TEXT PRIMARY KEY,
@@ -75,14 +99,42 @@ export async function runPostgresMigrations(pool: Pool, migrationsDir = path.res
     }
   }
 
-  return { applied, skipped };
+  return {
+    applied,
+    skipped,
+    latestMigration: files.length > 0 ? files[files.length - 1] : null,
+    totalMigrations: files.length,
+  };
+}
+
+export async function runPostgresMigrationsWithRetry(
+  pool: Pick<Pool, 'query' | 'connect'>,
+  migrationsDir = path.resolve(process.cwd(), 'db/migrations'),
+  options: { maxAttempts?: number; retryDelayMs?: number } = {},
+): Promise<MigrationResult> {
+  const maxAttempts = options.maxAttempts ?? 10;
+  const retryDelayMs = options.retryDelayMs ?? 1500;
+
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      return await runPostgresMigrations(pool, migrationsDir);
+    } catch (error) {
+      lastError = error;
+      if (!isTransientPgStartupError(error) || attempt === maxAttempts) {
+        throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+    }
+  }
+  throw lastError;
 }
 
 const isDirectExecution = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname);
 
 if (isDirectExecution) {
   const pool = new Pool(buildPgConfig());
-  runPostgresMigrations(pool)
+  runPostgresMigrationsWithRetry(pool)
     .then((result) => {
       console.log('Migrations complete:', result);
       return pool.end();

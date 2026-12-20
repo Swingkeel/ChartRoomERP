@@ -164,6 +164,7 @@ export interface FinancialAccount {
   name: string;
   accountType: 'Checking' | 'Savings' | 'Credit Card' | 'Asset' | 'Liability';
   institution: string;
+  last4?: string;
   balanceCents: number;
   updatedAt: string;
 }
@@ -201,19 +202,39 @@ export type TaxFlag =
   | 'R&D Activity'
   | 'Equipment / Section 179'
   | 'Materials & COGS'
+  | 'Website & Cloud Hosting'
+  | 'Software & SaaS'
+  | 'Contract Labor / 1099'
+  | 'Advertising & Marketing'
+  | 'Legal & Professional'
+  | 'Business Insurance'
+  | 'Bank & Merchant Fees'
+  | 'Business Meals (50%)'
   | 'Travel Expense'
-  | 'Home Office'
   | 'Vehicle Expense'
+  | 'Facilities & Rent'
+  | 'Home Office'
+  | 'Payroll & Benefits'
   | 'Operating Expense';
+
+export type RuleMatchMode = 'contains' | 'startsWith' | 'exact' | 'regex';
+export type RuleDirection = 'any' | 'inflow' | 'outflow';
 
 export interface CategorizationRule {
   id: string;
   vendorPattern: string;
+  matchMode?: RuleMatchMode;
   normalizedVendor: string;
   category: string;
   txType: TransactionType;
   isTaxDeductible: boolean;
   taxFlag: TaxFlag;
+  accountId?: string | null;
+  direction?: RuleDirection;
+  minAmountCents?: number | null;
+  maxAmountCents?: number | null;
+  projectId?: string | null;
+  priority?: number;
   confidenceHits: number;
   explanation: string;
   isActive: boolean;
@@ -237,6 +258,7 @@ export interface Transaction {
   isRecurring: boolean;
   matchReason: string;
   ruleId?: string | null;
+  transferPairId?: string | null;
   status: 'Suggested' | 'Approved' | 'Reconciled';
   dedupeHash?: string;
   createdAt: string;
@@ -246,6 +268,7 @@ export interface BankImportBatch {
   id: string;
   fileName: string;
   sourceAccount: string;
+  accountId?: string | null;
   rowCount: number;
   autoCategorizedCount: number;
   importedBy: string;
@@ -277,6 +300,9 @@ export interface ParsedBankRow {
   matchedRuleId: string | null;
   isDuplicate: boolean;
   suggestedProjectId: string | null;
+  matchedTransferId?: string | null;
+  matchedTransferSummary?: string | null;
+  externalFitId?: string | null;
 }
 
 export interface FinancialStatements {
@@ -286,6 +312,12 @@ export interface FinancialStatements {
     grossProfitCents: number;
     operatingExpensesCents: number;
     rdExpensesCents: number;
+    websiteAndSoftwareCents: number;
+    marketingExpensesCents: number;
+    payrollAndContractorCents: number;
+    facilitiesAndOverheadCents: number;
+    transfersExcludedCents: number;
+    transfersExcludedCount: number;
     netIncomeCents: number;
     categoryBreakdown: Array<{ category: string; amountCents: number; type: TransactionType }>;
   };
@@ -310,10 +342,14 @@ export interface FinancialStatements {
     totalDeductibleCents: number;
     rdQualifiedCents: number;
     section179EquipmentCents: number;
+    websiteAndCloudCents: number;
+    contractLabor1099Cents: number;
+    mealsDeductibleCents: number;
+    professionalAndInsuranceCents: number;
     travelAndVehicleCents: number;
     homeOfficeCents: number;
     flaggedCount: number;
-    byFlag: Array<{ flag: TaxFlag; amountCents: number; count: number }>;
+    byFlag: Array<{ flag: TaxFlag; amountCents: number; deductibleCents: number; count: number }>;
   };
 }
 
@@ -355,6 +391,8 @@ export interface WorkspaceSnapshot {
     documentStoragePath: string;
     version: string;
     apiVersion: string;
+    latestMigration?: string | null;
+    migrationCount?: number;
   };
 }
 

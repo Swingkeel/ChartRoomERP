@@ -2,6 +2,15 @@
 
 All notable changes to **ChartroomERP** are documented in this file.
 
+## [1.1.0] - 2026-12-19
+
+### Added
+- **Multi-Account US Bank CSV, Excel & OFX/QFX Import**: Dedicated `Checking`, `Savings`, `Credit Card`, `Asset`, and `Liability` accounts with `last4` identifiers, US Bank `Transaction=DEBIT/CREDIT` parsing, OFX/QFX bank export support, and automatic positive-charge sign inversion detection for credit card statements.
+- **Cross-Account Transfer Pairing**: Automatically links Checking-to-Credit-Card payments (`transfer_pair_id`, `tx_type: 'Transfer'`, `is_tax_deductible: false`) so both account balances update accurately without double-counting expenses in P&L.
+- **Corporate CPA Tax Categories & Rule Builder**: Expanded tax classifications (Website & Cloud Hosting, Software & SaaS, R&D §41, Equipment / Section 179, 1099 Contractors, 50%-deductible Business Meals) and a multi-condition Categorization Rule Builder (`contains`/`startsWith`/`exact`/`regex`, account scope, direction, min/max amount, project allocation, priority, and retroactive ledger re-apply).
+- **Granular Ledger Deletion Controls**: Delete single transactions, bulk-selected rows, entire import batches, or run a clean test-ledger reset with balance reversal.
+- **Zero-Data-Loss Upgrade Hardening**: Forward-only migration `0003_bank_reconciliation.sql`, startup PostgreSQL connection retry resilience, migration reporting on `/api/health`, full-volume backups (`postgres`, `chartroom_document_storage`, `chartroom_app_data`) in `scripts/backup.sh`/`restore.sh`, and `core.fileMode=false`-safe Git pulls in `scripts/upgrade.sh`.
+
 ## [1.0.0] - 2026-12-14
 
 ### Added

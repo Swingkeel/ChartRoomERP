@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { Pool } from 'pg';
-import { buildPgConfig, runPostgresMigrations } from './migrate.ts';
+import { buildPgConfig, runPostgresMigrationsWithRetry } from './migrate.ts';
 import { createDefaultSeedData } from './seedData.ts';
 import { hashPassword, hashSessionToken } from './auth.ts';
 import {
@@ -11,6 +11,7 @@ import {
   validateLogoDataUrl,
   verifyRasterMagicBytes,
 } from '../lib/branding.ts';
+import { matchesCategorizationRule } from '../lib/bankEngine.ts';
 import type {
   AuditLogEntry,
   AuthStatusResponse,
@@ -109,6 +110,8 @@ export class ChartroomStore {
   private documentDir: string;
   private storeFilePath: string;
   private writeQueue: Promise<void> = Promise.resolve();
+  private latestMigration: string | null = null;
+  private migrationCount = 0;
 
   constructor() {
     this.dataDir = path.resolve(process.env.LOCAL_DATA_DIR || './data');
@@ -123,7 +126,9 @@ export class ChartroomStore {
     const usePostgres = Boolean(process.env.POSTGRES_HOST || process.env.DATABASE_URL);
     if (usePostgres) {
       this.pgPool = new Pool(buildPgConfig());
-      await runPostgresMigrations(this.pgPool);
+      const migrationResult = await runPostgresMigrationsWithRetry(this.pgPool);
+      this.latestMigration = migrationResult.latestMigration;
+      this.migrationCount = migrationResult.totalMigrations;
       this.backend = 'postgresql';
     } else {
       this.backend = 'local-embedded';
@@ -135,8 +140,10 @@ export class ChartroomStore {
     return {
       storageBackend: this.backend,
       documentStoragePath: this.documentDir,
-      version: '1.0.0',
+      version: '1.1.0',
       apiVersion: 'v1',
+      latestMigration: this.latestMigration,
+      migrationCount: this.migrationCount,
     };
   }
 
@@ -593,8 +600,8 @@ export class ChartroomStore {
       }
       for (const a of seed.accounts) {
         await client.query(
-          `INSERT INTO financial_accounts (id, name, account_type, institution, balance_cents, updated_at) VALUES ($1, $2, $3, $4, $5, $6)`,
-          [mapUuid(a.id), a.name, a.accountType, a.institution, a.balanceCents, a.updatedAt],
+          `INSERT INTO financial_accounts (id, name, account_type, institution, last4, balance_cents, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+          [mapUuid(a.id), a.name, a.accountType, a.institution, a.last4 ?? '', a.balanceCents, a.updatedAt],
         );
       }
       for (const inv of seed.invoices) {
@@ -613,9 +620,9 @@ export class ChartroomStore {
       }
       for (const r of seed.rules) {
         await client.query(
-          `INSERT INTO categorization_rules (id, vendor_pattern, normalized_vendor, category, tx_type, is_tax_deductible, tax_flag, confidence_hits, explanation, is_active, created_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-          [mapUuid(r.id), r.vendorPattern, r.normalizedVendor, r.category, r.txType, r.isTaxDeductible, r.taxFlag, r.confidenceHits, r.explanation, r.isActive, r.createdAt],
+          `INSERT INTO categorization_rules (id, vendor_pattern, match_mode, normalized_vendor, category, tx_type, is_tax_deductible, tax_flag, direction, priority, confidence_hits, explanation, is_active, created_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
+          [mapUuid(r.id), r.vendorPattern, r.matchMode ?? 'contains', r.normalizedVendor, r.category, r.txType, r.isTaxDeductible, r.taxFlag, r.direction ?? 'any', r.priority ?? 100, r.confidenceHits, r.explanation, r.isActive, r.createdAt],
         );
       }
       for (const tx of seed.transactions) {
@@ -627,8 +634,8 @@ export class ChartroomStore {
       }
       for (const bi of seed.bankImports) {
         await client.query(
-          `INSERT INTO bank_imports (id, file_name, source_account, row_count, auto_categorized_count, imported_by, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-          [mapUuid(bi.id), bi.fileName, bi.sourceAccount, bi.rowCount, bi.autoCategorizedCount, bi.importedBy, bi.createdAt],
+          `INSERT INTO bank_imports (id, file_name, source_account, account_id, row_count, auto_categorized_count, imported_by, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+          [mapUuid(bi.id), bi.fileName, bi.sourceAccount, mapUuid(bi.accountId), bi.rowCount, bi.autoCategorizedCount, bi.importedBy, bi.createdAt],
         );
       }
       await client.query('COMMIT');
@@ -838,7 +845,7 @@ export class ChartroomStore {
         this.pgPool.query('SELECT * FROM invoices ORDER BY issued_date DESC'),
         this.pgPool.query('SELECT * FROM bills ORDER BY due_date ASC'),
         this.pgPool.query('SELECT * FROM transactions ORDER BY tx_date DESC, created_at DESC'),
-        this.pgPool.query('SELECT * FROM categorization_rules ORDER BY confidence_hits DESC'),
+        this.pgPool.query('SELECT * FROM categorization_rules ORDER BY priority DESC, confidence_hits DESC'),
         this.pgPool.query('SELECT * FROM bank_imports ORDER BY created_at DESC'),
         this.pgPool.query('SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT 40'),
         this.pgPool.query('SELECT id, email, full_name, role, is_active, created_at FROM users ORDER BY created_at ASC'),
@@ -968,6 +975,7 @@ export class ChartroomStore {
           name: a.name,
           accountType: a.account_type,
           institution: a.institution,
+          last4: a.last4 ?? '',
           balanceCents: Number(a.balance_cents),
           updatedAt: new Date(a.updated_at).toISOString(),
         })),
@@ -1013,6 +1021,7 @@ export class ChartroomStore {
           isRecurring: tx.is_recurring,
           matchReason: tx.match_reason,
           ruleId: tx.rule_id,
+          transferPairId: tx.transfer_pair_id ?? null,
           status: tx.status,
           dedupeHash: tx.dedupe_hash,
           createdAt: new Date(tx.created_at).toISOString(),
@@ -1020,11 +1029,18 @@ export class ChartroomStore {
         rules: rulesRes.rows.map((r) => ({
           id: r.id,
           vendorPattern: r.vendor_pattern,
+          matchMode: r.match_mode ?? 'contains',
           normalizedVendor: r.normalized_vendor,
           category: r.category,
           txType: r.tx_type,
           isTaxDeductible: r.is_tax_deductible,
           taxFlag: r.tax_flag,
+          accountId: r.account_id ?? null,
+          direction: r.direction ?? 'any',
+          minAmountCents: r.min_amount_cents != null ? Number(r.min_amount_cents) : null,
+          maxAmountCents: r.max_amount_cents != null ? Number(r.max_amount_cents) : null,
+          projectId: r.project_id ?? null,
+          priority: r.priority ?? 100,
           confidenceHits: r.confidence_hits,
           explanation: r.explanation,
           isActive: r.is_active,
@@ -1034,6 +1050,7 @@ export class ChartroomStore {
           id: bi.id,
           fileName: bi.file_name,
           sourceAccount: bi.source_account,
+          accountId: bi.account_id ?? null,
           rowCount: bi.row_count,
           autoCategorizedCount: bi.auto_categorized_count,
           importedBy: bi.imported_by,
@@ -1550,6 +1567,158 @@ export class ChartroomStore {
   }
 
   // ---------------------------------------------------------------------------
+  // Financial Accounts CRUD
+  // ---------------------------------------------------------------------------
+  async createFinancialAccount(
+    input: {
+      name: string;
+      accountType: FinancialAccount['accountType'];
+      institution: string;
+      last4?: string;
+      balanceCents: number;
+    },
+    actorLabel: string,
+  ): Promise<FinancialAccount> {
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    const cleanLast4 = (input.last4 ?? '').replace(/\D/g, '').slice(-4);
+    const account: FinancialAccount = {
+      id,
+      name: input.name.trim(),
+      accountType: input.accountType,
+      institution: input.institution.trim(),
+      last4: cleanLast4,
+      balanceCents: Math.round(input.balanceCents),
+      updatedAt: now,
+    };
+
+    if (this.pgPool) {
+      await this.pgPool.query(
+        `INSERT INTO financial_accounts (id, name, account_type, institution, last4, balance_cents, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+        [account.id, account.name, account.accountType, account.institution, account.last4, account.balanceCents, now],
+      );
+      await this.pgPool.query(
+        `INSERT INTO audit_logs (actor_label, action, entity_type, entity_id, summary) VALUES ($1, $2, $3, $4, $5)`,
+        [actorLabel, 'financial.account_created', 'account', account.id, `Created ${account.accountType} account ${account.name}`],
+      );
+      return account;
+    }
+
+    return this.withLocalMutation((data) => {
+      data.accounts.push(account);
+      data.auditLogs.unshift({
+        id: crypto.randomUUID(),
+        actorLabel,
+        action: 'financial.account_created',
+        entityType: 'account',
+        entityId: account.id,
+        summary: `Created ${account.accountType} account ${account.name}`,
+        createdAt: now,
+      });
+      return account;
+    });
+  }
+
+  async updateFinancialAccount(
+    accountId: string,
+    patch: {
+      name: string;
+      accountType: FinancialAccount['accountType'];
+      institution: string;
+      last4?: string;
+      balanceCents: number;
+    },
+    actorLabel: string,
+  ): Promise<FinancialAccount> {
+    const now = new Date().toISOString();
+    const cleanLast4 = (patch.last4 ?? '').replace(/\D/g, '').slice(-4);
+    if (this.pgPool) {
+      const res = await this.pgPool.query(
+        `UPDATE financial_accounts
+         SET name = $1, account_type = $2, institution = $3, last4 = $4, balance_cents = $5, updated_at = $6
+         WHERE id = $7
+         RETURNING *`,
+        [patch.name.trim(), patch.accountType, patch.institution.trim(), cleanLast4, Math.round(patch.balanceCents), now, accountId],
+      );
+      if (res.rows.length === 0) throw new Error('Account not found.');
+      const a = res.rows[0];
+      await this.pgPool.query(
+        `INSERT INTO audit_logs (actor_label, action, entity_type, entity_id, summary) VALUES ($1, $2, $3, $4, $5)`,
+        [actorLabel, 'financial.account_updated', 'account', accountId, `Updated account ${patch.name.trim()}`],
+      );
+      return {
+        id: a.id,
+        name: a.name,
+        accountType: a.account_type,
+        institution: a.institution,
+        last4: a.last4 ?? '',
+        balanceCents: Number(a.balance_cents),
+        updatedAt: new Date(a.updated_at).toISOString(),
+      };
+    }
+
+    return this.withLocalMutation((data) => {
+      const acc = data.accounts.find((a) => a.id === accountId);
+      if (!acc) throw new Error('Account not found.');
+      acc.name = patch.name.trim();
+      acc.accountType = patch.accountType;
+      acc.institution = patch.institution.trim();
+      acc.last4 = cleanLast4;
+      acc.balanceCents = Math.round(patch.balanceCents);
+      acc.updatedAt = now;
+      data.auditLogs.unshift({
+        id: crypto.randomUUID(),
+        actorLabel,
+        action: 'financial.account_updated',
+        entityType: 'account',
+        entityId: accountId,
+        summary: `Updated account ${acc.name}`,
+        createdAt: now,
+      });
+      return acc;
+    });
+  }
+
+  async deleteFinancialAccount(accountId: string, actorLabel: string): Promise<void> {
+    const now = new Date().toISOString();
+    if (this.pgPool) {
+      const txCheck = await this.pgPool.query<{ count: string }>(
+        'SELECT COUNT(*)::text AS count FROM transactions WHERE account_id = $1',
+        [accountId],
+      );
+      if (Number(txCheck.rows[0]?.count ?? '0') > 0) {
+        throw new Error('Delete or reset transactions linked to this account before deleting the account.');
+      }
+      const del = await this.pgPool.query('DELETE FROM financial_accounts WHERE id = $1 RETURNING name', [accountId]);
+      if (del.rows.length === 0) throw new Error('Account not found.');
+      await this.pgPool.query(
+        `INSERT INTO audit_logs (actor_label, action, entity_type, entity_id, summary) VALUES ($1, $2, $3, $4, $5)`,
+        [actorLabel, 'financial.account_deleted', 'account', accountId, `Deleted account ${del.rows[0].name}`],
+      );
+      return;
+    }
+
+    await this.withLocalMutation((data) => {
+      if (data.transactions.some((t) => t.accountId === accountId)) {
+        throw new Error('Delete or reset transactions linked to this account before deleting the account.');
+      }
+      const target = data.accounts.find((a) => a.id === accountId);
+      if (!target) throw new Error('Account not found.');
+      data.accounts = data.accounts.filter((a) => a.id !== accountId);
+      data.auditLogs.unshift({
+        id: crypto.randomUUID(),
+        actorLabel,
+        action: 'financial.account_deleted',
+        entityType: 'account',
+        entityId: accountId,
+        summary: `Deleted account ${target.name}`,
+        createdAt: now,
+      });
+    });
+  }
+
+  // ---------------------------------------------------------------------------
   // Bank Import Automation & Financials
   // ---------------------------------------------------------------------------
   async commitBankImport(input: {
@@ -1568,68 +1737,164 @@ export class ChartroomStore {
       isRecurring: boolean;
       matchReason: string;
       matchedRuleId: string | null;
+      matchedTransferId?: string | null;
       projectId: string | null;
       dedupeHash: string;
       learnRule: boolean;
     }>;
     importedBy: string;
-  }): Promise<{ importedCount: number; rulesLearnedCount: number }> {
+  }): Promise<{ importedCount: number; rulesLearnedCount: number; transfersLinkedCount: number }> {
     const now = new Date().toISOString();
     const importId = crypto.randomUUID();
     let rulesLearnedCount = 0;
+    let transfersLinkedCount = 0;
 
     if (this.pgPool) {
       const client = await this.pgPool.connect();
       try {
         await client.query('BEGIN');
-        const autoCount = input.rows.filter((r) => r.matchedRuleId !== null).length;
+        const autoCount = input.rows.filter((r) => r.matchedRuleId !== null || r.matchedTransferId).length;
         await client.query(
-          `INSERT INTO bank_imports (id, file_name, source_account, row_count, auto_categorized_count, imported_by, created_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-          [importId, input.fileName, input.sourceAccount, input.rows.length, autoCount, input.importedBy, now],
+          `INSERT INTO bank_imports (id, file_name, source_account, account_id, row_count, auto_categorized_count, imported_by, created_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+          [importId, input.fileName, input.sourceAccount, input.accountId, input.rows.length, autoCount, input.importedBy, now],
         );
+
+        let insertedCount = 0;
+        let accountBalanceDelta = 0;
 
         for (const r of input.rows) {
           let ruleId = r.matchedRuleId;
-          if (r.learnRule && r.vendorName.trim().length > 1) {
-            const upsertRes = await client.query<{ id: string }>(
-              `INSERT INTO categorization_rules (vendor_pattern, normalized_vendor, category, tx_type, is_tax_deductible, tax_flag, confidence_hits, explanation)
-               VALUES ($1, $2, $3, $4, $5, $6, 1, $7)
-               ON CONFLICT (vendor_pattern) DO UPDATE SET
-                 category = EXCLUDED.category,
-                 tx_type = EXCLUDED.tx_type,
-                 is_tax_deductible = EXCLUDED.is_tax_deductible,
-                 tax_flag = EXCLUDED.tax_flag,
-                 confidence_hits = categorization_rules.confidence_hits + 1,
-                 updated_at = NOW()
-               RETURNING id`,
-              [r.vendorName, r.vendorName, r.category, r.txType, r.isTaxDeductible, r.taxFlag, `Learned from ${input.fileName}`],
+          if (r.learnRule && r.vendorName.trim().length > 1 && r.txType !== 'Transfer' && r.txType !== 'Income') {
+            const existingRuleRes = await client.query<{ id: string }>(
+              `SELECT id FROM categorization_rules
+               WHERE LOWER(vendor_pattern) = LOWER($1) AND account_id IS NOT DISTINCT FROM $2
+               LIMIT 1`,
+              [r.vendorName, input.accountId],
             );
-            ruleId = upsertRes.rows[0]?.id ?? ruleId;
+            if (existingRuleRes.rows[0]) {
+              ruleId = existingRuleRes.rows[0].id;
+              await client.query(
+                `UPDATE categorization_rules
+                 SET category = $1, tx_type = $2, is_tax_deductible = $3, tax_flag = $4, confidence_hits = confidence_hits + 1, updated_at = NOW()
+                 WHERE id = $5`,
+                [r.category, r.txType, r.isTaxDeductible, r.taxFlag, ruleId],
+              );
+            } else {
+              const insRule = await client.query<{ id: string }>(
+                `INSERT INTO categorization_rules (vendor_pattern, match_mode, normalized_vendor, category, tx_type, is_tax_deductible, tax_flag, account_id, direction, priority, confidence_hits, explanation)
+                 VALUES ($1, 'contains', $2, $3, $4, $5, $6, $7, $8, 100, 1, $9)
+                 RETURNING id`,
+                [
+                  r.vendorName,
+                  r.vendorName,
+                  r.category,
+                  r.txType,
+                  r.isTaxDeductible,
+                  r.taxFlag,
+                  input.accountId,
+                  r.amountCents < 0 ? 'outflow' : 'inflow',
+                  `Learned from ${input.fileName}`,
+                ],
+              );
+              ruleId = insRule.rows[0]?.id ?? ruleId;
+            }
             rulesLearnedCount += 1;
+          } else if (ruleId) {
+            await client.query(
+              `UPDATE categorization_rules SET confidence_hits = confidence_hits + 1, updated_at = NOW() WHERE id = $1`,
+              [ruleId],
+            );
           }
 
-          await client.query(
-            `INSERT INTO transactions (import_id, account_id, project_id, tx_date, raw_description, vendor_name, amount_cents, tx_type, category, is_tax_deductible, tax_flag, is_recurring, match_reason, rule_id, status, dedupe_hash, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 'Approved', $15, $16)
-             ON CONFLICT (dedupe_hash) DO NOTHING`,
-            [importId, input.accountId, r.projectId, r.txDate, r.rawDescription, r.vendorName, r.amountCents, r.txType, r.category, r.isTaxDeductible, r.taxFlag, r.isRecurring, r.matchReason, ruleId, r.dedupeHash, now],
+          const newTxId = crypto.randomUUID();
+          const partnerId = r.matchedTransferId ?? null;
+          const insertRes = await client.query<{ id: string }>(
+            `INSERT INTO transactions (id, import_id, account_id, project_id, tx_date, raw_description, vendor_name, amount_cents, tx_type, category, is_tax_deductible, tax_flag, is_recurring, match_reason, rule_id, transfer_pair_id, status, dedupe_hash, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+             ON CONFLICT (dedupe_hash) DO NOTHING
+             RETURNING id`,
+            [
+              newTxId,
+              importId,
+              input.accountId,
+              r.txType === 'Transfer' ? null : r.projectId,
+              r.txDate,
+              r.rawDescription,
+              r.vendorName,
+              r.amountCents,
+              r.txType,
+              r.category,
+              r.txType === 'Transfer' || r.txType === 'Income' ? false : r.isTaxDeductible,
+              r.txType === 'Transfer' || r.txType === 'Income' ? 'None' : r.taxFlag,
+              r.isRecurring,
+              r.matchReason,
+              ruleId,
+              partnerId,
+              partnerId ? 'Reconciled' : 'Approved',
+              r.dedupeHash,
+              now,
+            ],
           );
 
-          if (r.projectId && r.txType === 'Expense') {
-            await client.query(
-              `UPDATE projects SET spent_cents = spent_cents + $1, updated_at = NOW() WHERE id = $2`,
-              [Math.abs(r.amountCents), r.projectId],
-            );
+          if (insertRes.rows.length > 0) {
+            insertedCount += 1;
+            accountBalanceDelta += r.amountCents;
+
+            if (partnerId) {
+              const partnerPrev = await client.query<{ project_id: string | null; tx_type: string; amount_cents: string }>(
+                `SELECT project_id, tx_type, amount_cents FROM transactions WHERE id = $1`,
+                [partnerId],
+              );
+              const prev = partnerPrev.rows[0];
+              if (prev && prev.project_id && prev.tx_type === 'Expense') {
+                await client.query(
+                  `UPDATE projects SET spent_cents = GREATEST(0, spent_cents - $1), updated_at = NOW() WHERE id = $2`,
+                  [Math.abs(Number(prev.amount_cents)), prev.project_id],
+                );
+              }
+              await client.query(
+                `UPDATE transactions
+                 SET transfer_pair_id = $1, tx_type = 'Transfer', category = $2, is_tax_deductible = FALSE, tax_flag = 'None', project_id = NULL, status = 'Reconciled'
+                 WHERE id = $3`,
+                [newTxId, r.category, partnerId],
+              );
+              transfersLinkedCount += 1;
+            }
+
+            if (r.projectId && r.txType === 'Expense') {
+              await client.query(
+                `UPDATE projects SET spent_cents = spent_cents + $1, updated_at = NOW() WHERE id = $2`,
+                [Math.abs(r.amountCents), r.projectId],
+              );
+            }
           }
         }
 
+        if (input.accountId && accountBalanceDelta !== 0) {
+          await client.query(
+            `UPDATE financial_accounts SET balance_cents = balance_cents + $1, updated_at = NOW() WHERE id = $2`,
+            [accountBalanceDelta, input.accountId],
+          );
+        }
+
+        await client.query(
+          `UPDATE bank_imports SET row_count = $1 WHERE id = $2`,
+          [insertedCount, importId],
+        );
+
         await client.query(
           `INSERT INTO audit_logs (actor_label, action, entity_type, entity_id, summary) VALUES ($1, $2, $3, $4, $5)`,
-          [input.importedBy, 'bank.import_committed', 'bank_import', importId, `Imported ${input.rows.length} transactions from ${input.fileName}`],
+          [
+            input.importedBy,
+            'bank.import_committed',
+            'bank_import',
+            importId,
+            `Imported ${insertedCount} transactions from ${input.fileName} (${transfersLinkedCount} linked transfers)`,
+          ],
         );
         await client.query('COMMIT');
-        return { importedCount: input.rows.length, rulesLearnedCount };
+        return { importedCount: insertedCount, rulesLearnedCount, transfersLinkedCount };
       } catch (err) {
         await client.query('ROLLBACK');
         throw err;
@@ -1641,14 +1906,17 @@ export class ChartroomStore {
     return this.withLocalMutation((data) => {
       const existingHashes = new Set(data.transactions.map((t) => t.dedupeHash).filter(Boolean));
       let importedCount = 0;
+      let accountBalanceDelta = 0;
 
       for (const r of input.rows) {
         if (existingHashes.has(r.dedupeHash)) continue;
         let ruleId = r.matchedRuleId;
 
-        if (r.learnRule && r.vendorName.trim().length > 1) {
+        if (r.learnRule && r.vendorName.trim().length > 1 && r.txType !== 'Transfer' && r.txType !== 'Income') {
           const existingRule = data.rules.find(
-            (rule) => rule.vendorPattern.toLowerCase() === r.vendorName.toLowerCase(),
+            (rule) =>
+              rule.vendorPattern.toLowerCase() === r.vendorName.toLowerCase() &&
+              (rule.accountId ?? null) === (input.accountId ?? null),
           );
           if (existingRule) {
             existingRule.category = r.category;
@@ -1661,11 +1929,15 @@ export class ChartroomStore {
             const newRule: CategorizationRule = {
               id: crypto.randomUUID(),
               vendorPattern: r.vendorName,
+              matchMode: 'contains',
               normalizedVendor: r.vendorName,
               category: r.category,
               txType: r.txType,
               isTaxDeductible: r.isTaxDeductible,
               taxFlag: r.taxFlag,
+              accountId: input.accountId,
+              direction: r.amountCents < 0 ? 'outflow' : 'inflow',
+              priority: 100,
               confidenceHits: 1,
               explanation: `Learned from ${input.fileName}`,
               isActive: true,
@@ -1680,11 +1952,13 @@ export class ChartroomStore {
           if (matchedRule) matchedRule.confidenceHits += 1;
         }
 
+        const newTxId = crypto.randomUUID();
+        const partnerId = r.matchedTransferId ?? null;
         const tx: Transaction = {
-          id: crypto.randomUUID(),
+          id: newTxId,
           importId,
           accountId: input.accountId,
-          projectId: r.projectId,
+          projectId: r.txType === 'Transfer' ? null : r.projectId,
           companyId: null,
           txDate: r.txDate,
           rawDescription: r.rawDescription,
@@ -1692,18 +1966,41 @@ export class ChartroomStore {
           amountCents: r.amountCents,
           txType: r.txType,
           category: r.category,
-          isTaxDeductible: r.isTaxDeductible,
-          taxFlag: r.taxFlag,
+          isTaxDeductible: r.txType === 'Transfer' || r.txType === 'Income' ? false : r.isTaxDeductible,
+          taxFlag: r.txType === 'Transfer' || r.txType === 'Income' ? 'None' : r.taxFlag,
           isRecurring: r.isRecurring,
           matchReason: r.matchReason,
           ruleId,
-          status: 'Approved',
+          transferPairId: partnerId,
+          status: partnerId ? 'Reconciled' : 'Approved',
           dedupeHash: r.dedupeHash,
           createdAt: now,
         };
+
+        if (partnerId) {
+          const partner = data.transactions.find((t) => t.id === partnerId);
+          if (partner) {
+            if (partner.projectId && partner.txType === 'Expense') {
+              const prevProj = data.projects.find((p) => p.id === partner.projectId);
+              if (prevProj) {
+                prevProj.spentCents = Math.max(0, prevProj.spentCents - Math.abs(partner.amountCents));
+              }
+            }
+            partner.transferPairId = newTxId;
+            partner.txType = 'Transfer';
+            partner.category = r.category;
+            partner.isTaxDeductible = false;
+            partner.taxFlag = 'None';
+            partner.projectId = null;
+            partner.status = 'Reconciled';
+            transfersLinkedCount += 1;
+          }
+        }
+
         data.transactions.unshift(tx);
         existingHashes.add(r.dedupeHash);
         importedCount += 1;
+        accountBalanceDelta += r.amountCents;
 
         if (r.projectId && r.txType === 'Expense') {
           const proj = data.projects.find((p) => p.id === r.projectId);
@@ -1711,12 +2008,21 @@ export class ChartroomStore {
         }
       }
 
+      if (input.accountId && accountBalanceDelta !== 0) {
+        const acc = data.accounts.find((a) => a.id === input.accountId);
+        if (acc) {
+          acc.balanceCents += accountBalanceDelta;
+          acc.updatedAt = now;
+        }
+      }
+
       data.bankImports.unshift({
         id: importId,
         fileName: input.fileName,
         sourceAccount: input.sourceAccount,
+        accountId: input.accountId,
         rowCount: importedCount,
-        autoCategorizedCount: input.rows.filter((r) => r.matchedRuleId !== null).length,
+        autoCategorizedCount: input.rows.filter((r) => r.matchedRuleId !== null || r.matchedTransferId).length,
         importedBy: input.importedBy,
         createdAt: now,
       });
@@ -1727,45 +2033,718 @@ export class ChartroomStore {
         action: 'bank.import_committed',
         entityType: 'bank_import',
         entityId: importId,
-        summary: `Imported ${importedCount} transactions from ${input.fileName} (${rulesLearnedCount} rules updated)`,
+        summary: `Imported ${importedCount} transactions from ${input.fileName} (${transfersLinkedCount} linked transfers, ${rulesLearnedCount} rules updated)`,
         createdAt: now,
       });
 
-      return { importedCount, rulesLearnedCount };
+      return { importedCount, rulesLearnedCount, transfersLinkedCount };
     });
   }
 
-  async toggleRuleActive(ruleId: string, isActive: boolean): Promise<void> {
+  // ---------------------------------------------------------------------------
+  // Categorization Rules CRUD & Retroactive Re-Apply
+  // ---------------------------------------------------------------------------
+  async createRule(
+    input: {
+      vendorPattern: string;
+      matchMode: NonNullable<CategorizationRule['matchMode']>;
+      normalizedVendor: string;
+      category: string;
+      txType: Transaction['txType'];
+      isTaxDeductible: boolean;
+      taxFlag: Transaction['taxFlag'];
+      accountId?: string | null;
+      direction?: NonNullable<CategorizationRule['direction']>;
+      minAmountCents?: number | null;
+      maxAmountCents?: number | null;
+      projectId?: string | null;
+      priority?: number;
+      explanation?: string;
+    },
+    actorLabel: string,
+  ): Promise<CategorizationRule> {
+    const id = crypto.randomUUID();
+    const now = new Date().toISOString();
+    const rule: CategorizationRule = {
+      id,
+      vendorPattern: input.vendorPattern.trim(),
+      matchMode: input.matchMode || 'contains',
+      normalizedVendor: input.normalizedVendor.trim() || input.vendorPattern.trim(),
+      category: input.category,
+      txType: input.txType,
+      isTaxDeductible: input.txType === 'Transfer' || input.txType === 'Income' ? false : input.isTaxDeductible,
+      taxFlag: input.txType === 'Transfer' || input.txType === 'Income' ? 'None' : input.taxFlag,
+      accountId: input.accountId || null,
+      direction: input.direction || 'any',
+      minAmountCents: input.minAmountCents ?? null,
+      maxAmountCents: input.maxAmountCents ?? null,
+      projectId: input.projectId || null,
+      priority: input.priority ?? 150,
+      confidenceHits: 0,
+      explanation: input.explanation?.trim() || `Custom rule created by ${actorLabel}`,
+      isActive: true,
+      createdAt: now,
+    };
+
     if (this.pgPool) {
-      await this.pgPool.query('UPDATE categorization_rules SET is_active = $1, updated_at = NOW() WHERE id = $2', [isActive, ruleId]);
+      await this.pgPool.query(
+        `INSERT INTO categorization_rules (id, vendor_pattern, match_mode, normalized_vendor, category, tx_type, is_tax_deductible, tax_flag, account_id, direction, min_amount_cents, max_amount_cents, project_id, priority, confidence_hits, explanation, is_active, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 0, $15, TRUE, $16, $16)`,
+        [
+          rule.id,
+          rule.vendorPattern,
+          rule.matchMode,
+          rule.normalizedVendor,
+          rule.category,
+          rule.txType,
+          rule.isTaxDeductible,
+          rule.taxFlag,
+          rule.accountId,
+          rule.direction,
+          rule.minAmountCents,
+          rule.maxAmountCents,
+          rule.projectId,
+          rule.priority,
+          rule.explanation,
+          now,
+        ],
+      );
+      await this.pgPool.query(
+        `INSERT INTO audit_logs (actor_label, action, entity_type, entity_id, summary) VALUES ($1, $2, $3, $4, $5)`,
+        [actorLabel, 'bank.rule_created', 'rule', rule.id, `Created rule "${rule.normalizedVendor}" → ${rule.category}`],
+      );
+      return rule;
+    }
+
+    return this.withLocalMutation((data) => {
+      data.rules.unshift(rule);
+      data.rules.sort((a, b) => (b.priority ?? 100) - (a.priority ?? 100) || b.confidenceHits - a.confidenceHits);
+      data.auditLogs.unshift({
+        id: crypto.randomUUID(),
+        actorLabel,
+        action: 'bank.rule_created',
+        entityType: 'rule',
+        entityId: rule.id,
+        summary: `Created rule "${rule.normalizedVendor}" → ${rule.category}`,
+        createdAt: now,
+      });
+      return rule;
+    });
+  }
+
+  async updateRule(
+    ruleId: string,
+    patch: Partial<{
+      isActive: boolean;
+      vendorPattern: string;
+      matchMode: NonNullable<CategorizationRule['matchMode']>;
+      normalizedVendor: string;
+      category: string;
+      txType: Transaction['txType'];
+      isTaxDeductible: boolean;
+      taxFlag: Transaction['taxFlag'];
+      accountId: string | null;
+      direction: NonNullable<CategorizationRule['direction']>;
+      minAmountCents: number | null;
+      maxAmountCents: number | null;
+      projectId: string | null;
+      priority: number;
+      explanation: string;
+    }>,
+    actorLabel: string,
+  ): Promise<CategorizationRule> {
+    const now = new Date().toISOString();
+    if (this.pgPool) {
+      const existingRes = await this.pgPool.query('SELECT * FROM categorization_rules WHERE id = $1', [ruleId]);
+      if (existingRes.rows.length === 0) throw new Error('Rule not found.');
+      const cur = existingRes.rows[0];
+      const nextTxType = patch.txType ?? cur.tx_type;
+      const nextIsDed = nextTxType === 'Transfer' || nextTxType === 'Income' ? false : patch.isTaxDeductible ?? cur.is_tax_deductible;
+      const nextFlag = nextTxType === 'Transfer' || nextTxType === 'Income' ? 'None' : patch.taxFlag ?? cur.tax_flag;
+      const res = await this.pgPool.query(
+        `UPDATE categorization_rules
+         SET vendor_pattern = $1,
+             match_mode = $2,
+             normalized_vendor = $3,
+             category = $4,
+             tx_type = $5,
+             is_tax_deductible = $6,
+             tax_flag = $7,
+             account_id = $8,
+             direction = $9,
+             min_amount_cents = $10,
+             max_amount_cents = $11,
+             project_id = $12,
+             priority = $13,
+             explanation = $14,
+             is_active = $15,
+             updated_at = NOW()
+         WHERE id = $16
+         RETURNING *`,
+        [
+          patch.vendorPattern !== undefined ? patch.vendorPattern.trim() : cur.vendor_pattern,
+          patch.matchMode ?? cur.match_mode ?? 'contains',
+          patch.normalizedVendor !== undefined ? patch.normalizedVendor.trim() : cur.normalized_vendor,
+          patch.category ?? cur.category,
+          nextTxType,
+          nextIsDed,
+          nextFlag,
+          patch.accountId !== undefined ? patch.accountId : cur.account_id,
+          patch.direction ?? cur.direction ?? 'any',
+          patch.minAmountCents !== undefined ? patch.minAmountCents : cur.min_amount_cents,
+          patch.maxAmountCents !== undefined ? patch.maxAmountCents : cur.max_amount_cents,
+          patch.projectId !== undefined ? patch.projectId : cur.project_id,
+          patch.priority ?? cur.priority ?? 100,
+          patch.explanation !== undefined ? patch.explanation.trim() : cur.explanation,
+          patch.isActive !== undefined ? patch.isActive : cur.is_active,
+          ruleId,
+        ],
+      );
+      const r = res.rows[0];
+      return {
+        id: r.id,
+        vendorPattern: r.vendor_pattern,
+        matchMode: r.match_mode ?? 'contains',
+        normalizedVendor: r.normalized_vendor,
+        category: r.category,
+        txType: r.tx_type,
+        isTaxDeductible: r.is_tax_deductible,
+        taxFlag: r.tax_flag,
+        accountId: r.account_id ?? null,
+        direction: r.direction ?? 'any',
+        minAmountCents: r.min_amount_cents != null ? Number(r.min_amount_cents) : null,
+        maxAmountCents: r.max_amount_cents != null ? Number(r.max_amount_cents) : null,
+        projectId: r.project_id ?? null,
+        priority: r.priority ?? 100,
+        confidenceHits: r.confidence_hits,
+        explanation: r.explanation,
+        isActive: r.is_active,
+        createdAt: new Date(r.created_at).toISOString(),
+      };
+    }
+
+    return this.withLocalMutation((data) => {
+      const rule = data.rules.find((r) => r.id === ruleId);
+      if (!rule) throw new Error('Rule not found.');
+      if (patch.vendorPattern !== undefined) rule.vendorPattern = patch.vendorPattern.trim();
+      if (patch.matchMode !== undefined) rule.matchMode = patch.matchMode;
+      if (patch.normalizedVendor !== undefined) rule.normalizedVendor = patch.normalizedVendor.trim();
+      if (patch.category !== undefined) rule.category = patch.category;
+      if (patch.txType !== undefined) rule.txType = patch.txType;
+      if (patch.isTaxDeductible !== undefined) rule.isTaxDeductible = patch.isTaxDeductible;
+      if (patch.taxFlag !== undefined) rule.taxFlag = patch.taxFlag;
+      if (patch.accountId !== undefined) rule.accountId = patch.accountId;
+      if (patch.direction !== undefined) rule.direction = patch.direction;
+      if (patch.minAmountCents !== undefined) rule.minAmountCents = patch.minAmountCents;
+      if (patch.maxAmountCents !== undefined) rule.maxAmountCents = patch.maxAmountCents;
+      if (patch.projectId !== undefined) rule.projectId = patch.projectId;
+      if (patch.priority !== undefined) rule.priority = patch.priority;
+      if (patch.explanation !== undefined) rule.explanation = patch.explanation.trim();
+      if (patch.isActive !== undefined) rule.isActive = patch.isActive;
+      if (rule.txType === 'Transfer' || rule.txType === 'Income') {
+        rule.isTaxDeductible = false;
+        rule.taxFlag = 'None';
+      }
+      data.rules.sort((a, b) => (b.priority ?? 100) - (a.priority ?? 100) || b.confidenceHits - a.confidenceHits);
+      data.auditLogs.unshift({
+        id: crypto.randomUUID(),
+        actorLabel,
+        action: 'bank.rule_updated',
+        entityType: 'rule',
+        entityId: ruleId,
+        summary: `Updated rule "${rule.normalizedVendor}"`,
+        createdAt: now,
+      });
+      return rule;
+    });
+  }
+
+  async deleteRule(ruleId: string, actorLabel: string): Promise<void> {
+    const now = new Date().toISOString();
+    if (this.pgPool) {
+      const del = await this.pgPool.query('DELETE FROM categorization_rules WHERE id = $1 RETURNING normalized_vendor', [ruleId]);
+      if (del.rows.length === 0) throw new Error('Rule not found.');
+      await this.pgPool.query(
+        `INSERT INTO audit_logs (actor_label, action, entity_type, entity_id, summary) VALUES ($1, $2, $3, $4, $5)`,
+        [actorLabel, 'bank.rule_deleted', 'rule', ruleId, `Deleted categorization rule "${del.rows[0].normalized_vendor}"`],
+      );
       return;
     }
+
     await this.withLocalMutation((data) => {
-      const rule = data.rules.find((r) => r.id === ruleId);
-      if (rule) rule.isActive = isActive;
+      const target = data.rules.find((r) => r.id === ruleId);
+      if (!target) throw new Error('Rule not found.');
+      data.rules = data.rules.filter((r) => r.id !== ruleId);
+      for (const tx of data.transactions) {
+        if (tx.ruleId === ruleId) tx.ruleId = null;
+      }
+      data.auditLogs.unshift({
+        id: crypto.randomUUID(),
+        actorLabel,
+        action: 'bank.rule_deleted',
+        entityType: 'rule',
+        entityId: ruleId,
+        summary: `Deleted categorization rule "${target.normalizedVendor}"`,
+        createdAt: now,
+      });
     });
   }
 
+  async applyRulesToLedger(actorLabel: string): Promise<{ updatedCount: number }> {
+    const snapshot = await this.getWorkspaceSnapshot();
+    const sortedRules = [...snapshot.rules].sort(
+      (a, b) => (b.priority ?? 100) - (a.priority ?? 100) || b.confidenceHits - a.confidenceHits,
+    );
+
+    const updates: Array<{ tx: Transaction; matched: CategorizationRule }> = [];
+    for (const tx of snapshot.transactions) {
+      if (tx.txType === 'Transfer' && tx.transferPairId) continue;
+      const matched = sortedRules.find((rule) =>
+        matchesCategorizationRule(rule, tx.rawDescription, tx.vendorName, tx.amountCents, tx.accountId),
+      );
+      if (!matched) continue;
+      const nextIsDed = matched.txType === 'Transfer' || matched.txType === 'Income' ? false : matched.isTaxDeductible;
+      const nextFlag = matched.txType === 'Transfer' || matched.txType === 'Income' ? 'None' : matched.taxFlag;
+      if (
+        tx.category !== matched.category ||
+        tx.txType !== matched.txType ||
+        tx.taxFlag !== nextFlag ||
+        tx.isTaxDeductible !== nextIsDed ||
+        tx.vendorName !== matched.normalizedVendor ||
+        tx.ruleId !== matched.id
+      ) {
+        updates.push({ tx, matched });
+      }
+    }
+
+    if (updates.length === 0) return { updatedCount: 0 };
+    const now = new Date().toISOString();
+
+    if (this.pgPool) {
+      const client = await this.pgPool.connect();
+      try {
+        await client.query('BEGIN');
+        for (const { tx, matched } of updates) {
+          const nextIsDed = matched.txType === 'Transfer' || matched.txType === 'Income' ? false : matched.isTaxDeductible;
+          const nextFlag = matched.txType === 'Transfer' || matched.txType === 'Income' ? 'None' : matched.taxFlag;
+          const nextProjectId = matched.projectId ?? tx.projectId ?? null;
+          await client.query(
+            `UPDATE transactions
+             SET vendor_name = $1, category = $2, tx_type = $3, is_tax_deductible = $4, tax_flag = $5, project_id = $6, rule_id = $7, match_reason = $8
+             WHERE id = $9`,
+            [
+              matched.normalizedVendor,
+              matched.category,
+              matched.txType,
+              nextIsDed,
+              nextFlag,
+              nextProjectId,
+              matched.id,
+              `Applied rule "${matched.normalizedVendor}"`,
+              tx.id,
+            ],
+          );
+        }
+        await client.query(
+          `INSERT INTO audit_logs (actor_label, action, entity_type, entity_id, summary) VALUES ($1, $2, $3, $4, $5)`,
+          [actorLabel, 'bank.rules_reapplied', 'rule', 'batch', `Re-applied active rules to ${updates.length} transactions`],
+        );
+        await client.query('COMMIT');
+        return { updatedCount: updates.length };
+      } catch (err) {
+        await client.query('ROLLBACK');
+        throw err;
+      } finally {
+        client.release();
+      }
+    }
+
+    return this.withLocalMutation((data) => {
+      const updateMap = new Map(updates.map((u) => [u.tx.id, u.matched]));
+      for (const tx of data.transactions) {
+        const matched = updateMap.get(tx.id);
+        if (!matched) continue;
+        tx.vendorName = matched.normalizedVendor;
+        tx.category = matched.category;
+        tx.txType = matched.txType;
+        tx.isTaxDeductible = matched.txType === 'Transfer' || matched.txType === 'Income' ? false : matched.isTaxDeductible;
+        tx.taxFlag = matched.txType === 'Transfer' || matched.txType === 'Income' ? 'None' : matched.taxFlag;
+        if (matched.projectId) tx.projectId = matched.projectId;
+        tx.ruleId = matched.id;
+        tx.matchReason = `Applied rule "${matched.normalizedVendor}"`;
+      }
+      data.auditLogs.unshift({
+        id: crypto.randomUUID(),
+        actorLabel,
+        action: 'bank.rules_reapplied',
+        entityType: 'rule',
+        entityId: 'batch',
+        summary: `Re-applied active rules to ${updates.length} transactions`,
+        createdAt: now,
+      });
+      return { updatedCount: updates.length };
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Transaction Edits, Single/Batch Deletion & Clean Ledger Reset
+  // ---------------------------------------------------------------------------
   async updateTransactionCategory(
     txId: string,
-    patch: { category: string; taxFlag: Transaction['taxFlag']; isTaxDeductible: boolean },
+    patch: {
+      category: string;
+      taxFlag: Transaction['taxFlag'];
+      isTaxDeductible: boolean;
+      txType?: Transaction['txType'];
+      accountId?: string | null;
+      projectId?: string | null;
+    },
     actorLabel: string,
   ): Promise<void> {
     if (this.pgPool) {
+      const existingRes = await this.pgPool.query('SELECT * FROM transactions WHERE id = $1', [txId]);
+      if (existingRes.rows.length === 0) throw new Error('Transaction not found.');
+      const cur = existingRes.rows[0];
+      const nextTxType = patch.txType ?? cur.tx_type;
+      const nextFlag = nextTxType === 'Transfer' || nextTxType === 'Income' ? 'None' : patch.taxFlag;
+      const nextDed = nextTxType === 'Transfer' || nextTxType === 'Income' ? false : patch.isTaxDeductible;
       await this.pgPool.query(
-        'UPDATE transactions SET category = $1, tax_flag = $2, is_tax_deductible = $3 WHERE id = $4',
-        [patch.category, patch.taxFlag, patch.isTaxDeductible, txId],
+        `UPDATE transactions
+         SET category = $1, tax_flag = $2, is_tax_deductible = $3, tx_type = $4, account_id = $5, project_id = $6, match_reason = $7
+         WHERE id = $8`,
+        [
+          patch.category,
+          nextFlag,
+          nextDed,
+          nextTxType,
+          patch.accountId !== undefined ? patch.accountId : cur.account_id,
+          patch.projectId !== undefined ? patch.projectId : cur.project_id,
+          `Updated manually by ${actorLabel}`,
+          txId,
+        ],
       );
       return;
     }
     await this.withLocalMutation((data) => {
       const tx = data.transactions.find((t) => t.id === txId);
-      if (tx) {
-        tx.category = patch.category;
-        tx.taxFlag = patch.taxFlag;
-        tx.isTaxDeductible = patch.isTaxDeductible;
-        tx.matchReason = `Updated manually by ${actorLabel}`;
+      if (!tx) throw new Error('Transaction not found.');
+      if (patch.txType) tx.txType = patch.txType;
+      if (patch.accountId !== undefined) tx.accountId = patch.accountId;
+      if (patch.projectId !== undefined) tx.projectId = patch.projectId;
+      tx.category = patch.category;
+      tx.taxFlag = tx.txType === 'Transfer' || tx.txType === 'Income' ? 'None' : patch.taxFlag;
+      tx.isTaxDeductible = tx.txType === 'Transfer' || tx.txType === 'Income' ? false : patch.isTaxDeductible;
+      tx.matchReason = `Updated manually by ${actorLabel}`;
+    });
+  }
+
+  async deleteTransactions(txIds: string[], actorLabel: string): Promise<{ deletedCount: number }> {
+    const uniqueIds = Array.from(new Set(txIds.filter(Boolean)));
+    if (uniqueIds.length === 0) return { deletedCount: 0 };
+    const now = new Date().toISOString();
+
+    if (this.pgPool) {
+      const client = await this.pgPool.connect();
+      try {
+        await client.query('BEGIN');
+        const rowsRes = await client.query<{
+          id: string;
+          account_id: string | null;
+          project_id: string | null;
+          amount_cents: string;
+          tx_type: string;
+          vendor_name: string;
+        }>(
+          `SELECT id, account_id, project_id, amount_cents, tx_type, vendor_name FROM transactions WHERE id = ANY($1::uuid[])`,
+          [uniqueIds],
+        );
+        if (rowsRes.rows.length === 0) {
+          await client.query('ROLLBACK');
+          return { deletedCount: 0 };
+        }
+
+        await client.query(
+          `UPDATE transactions SET transfer_pair_id = NULL, status = 'Approved' WHERE transfer_pair_id = ANY($1::uuid[])`,
+          [uniqueIds],
+        );
+
+        for (const row of rowsRes.rows) {
+          const amt = Number(row.amount_cents);
+          if (row.account_id) {
+            await client.query(
+              `UPDATE financial_accounts SET balance_cents = balance_cents - $1, updated_at = NOW() WHERE id = $2`,
+              [amt, row.account_id],
+            );
+          }
+          if (row.project_id && row.tx_type === 'Expense') {
+            await client.query(
+              `UPDATE projects SET spent_cents = GREATEST(0, spent_cents - $1), updated_at = NOW() WHERE id = $2`,
+              [Math.abs(amt), row.project_id],
+            );
+          }
+        }
+
+        await client.query(`DELETE FROM transactions WHERE id = ANY($1::uuid[])`, [uniqueIds]);
+        await client.query(
+          `INSERT INTO audit_logs (actor_label, action, entity_type, entity_id, summary) VALUES ($1, $2, $3, $4, $5)`,
+          [
+            actorLabel,
+            'bank.transactions_deleted',
+            'transaction',
+            uniqueIds[0],
+            rowsRes.rows.length === 1
+              ? `Deleted transaction ${rowsRes.rows[0].vendor_name}`
+              : `Deleted ${rowsRes.rows.length} ledger transactions`,
+          ],
+        );
+        await client.query('COMMIT');
+        return { deletedCount: rowsRes.rows.length };
+      } catch (err) {
+        await client.query('ROLLBACK');
+        throw err;
+      } finally {
+        client.release();
       }
+    }
+
+    return this.withLocalMutation((data) => {
+      const idSet = new Set(uniqueIds);
+      const targets = data.transactions.filter((t) => idSet.has(t.id));
+      if (targets.length === 0) return { deletedCount: 0 };
+
+      for (const tx of data.transactions) {
+        if (tx.transferPairId && idSet.has(tx.transferPairId)) {
+          tx.transferPairId = null;
+          tx.status = 'Approved';
+        }
+      }
+
+      for (const t of targets) {
+        if (t.accountId) {
+          const acc = data.accounts.find((a) => a.id === t.accountId);
+          if (acc) {
+            acc.balanceCents -= t.amountCents;
+            acc.updatedAt = now;
+          }
+        }
+        if (t.projectId && t.txType === 'Expense') {
+          const proj = data.projects.find((p) => p.id === t.projectId);
+          if (proj) proj.spentCents = Math.max(0, proj.spentCents - Math.abs(t.amountCents));
+        }
+      }
+
+      data.transactions = data.transactions.filter((t) => !idSet.has(t.id));
+      data.auditLogs.unshift({
+        id: crypto.randomUUID(),
+        actorLabel,
+        action: 'bank.transactions_deleted',
+        entityType: 'transaction',
+        entityId: uniqueIds[0],
+        summary:
+          targets.length === 1
+            ? `Deleted transaction ${targets[0].vendorName}`
+            : `Deleted ${targets.length} ledger transactions`,
+        createdAt: now,
+      });
+      return { deletedCount: targets.length };
+    });
+  }
+
+  async deleteBankImportBatch(importId: string, actorLabel: string): Promise<{ deletedCount: number }> {
+    const now = new Date().toISOString();
+    if (this.pgPool) {
+      const client = await this.pgPool.connect();
+      try {
+        await client.query('BEGIN');
+        const batchRes = await client.query<{ file_name: string }>('SELECT file_name FROM bank_imports WHERE id = $1', [importId]);
+        if (batchRes.rows.length === 0) throw new Error('Import batch not found.');
+
+        const rowsRes = await client.query<{
+          id: string;
+          account_id: string | null;
+          project_id: string | null;
+          amount_cents: string;
+          tx_type: string;
+        }>('SELECT id, account_id, project_id, amount_cents, tx_type FROM transactions WHERE import_id = $1', [importId]);
+
+        const txIds = rowsRes.rows.map((r) => r.id);
+        if (txIds.length > 0) {
+          await client.query(
+            `UPDATE transactions SET transfer_pair_id = NULL, status = 'Approved' WHERE transfer_pair_id = ANY($1::uuid[])`,
+            [txIds],
+          );
+          for (const row of rowsRes.rows) {
+            const amt = Number(row.amount_cents);
+            if (row.account_id) {
+              await client.query(
+                `UPDATE financial_accounts SET balance_cents = balance_cents - $1, updated_at = NOW() WHERE id = $2`,
+                [amt, row.account_id],
+              );
+            }
+            if (row.project_id && row.tx_type === 'Expense') {
+              await client.query(
+                `UPDATE projects SET spent_cents = GREATEST(0, spent_cents - $1), updated_at = NOW() WHERE id = $2`,
+                [Math.abs(amt), row.project_id],
+              );
+            }
+          }
+          await client.query('DELETE FROM transactions WHERE import_id = $1', [importId]);
+        }
+
+        await client.query('DELETE FROM bank_imports WHERE id = $1', [importId]);
+        await client.query(
+          `INSERT INTO audit_logs (actor_label, action, entity_type, entity_id, summary) VALUES ($1, $2, $3, $4, $5)`,
+          [actorLabel, 'bank.batch_deleted', 'bank_import', importId, `Deleted import batch ${batchRes.rows[0].file_name} (${txIds.length} rows)`],
+        );
+        await client.query('COMMIT');
+        return { deletedCount: txIds.length };
+      } catch (err) {
+        await client.query('ROLLBACK');
+        throw err;
+      } finally {
+        client.release();
+      }
+    }
+
+    return this.withLocalMutation((data) => {
+      const batch = data.bankImports.find((b) => b.id === importId);
+      if (!batch) throw new Error('Import batch not found.');
+      const targets = data.transactions.filter((t) => t.importId === importId);
+      const idSet = new Set(targets.map((t) => t.id));
+
+      for (const tx of data.transactions) {
+        if (tx.transferPairId && idSet.has(tx.transferPairId)) {
+          tx.transferPairId = null;
+          tx.status = 'Approved';
+        }
+      }
+
+      for (const t of targets) {
+        if (t.accountId) {
+          const acc = data.accounts.find((a) => a.id === t.accountId);
+          if (acc) {
+            acc.balanceCents -= t.amountCents;
+            acc.updatedAt = now;
+          }
+        }
+        if (t.projectId && t.txType === 'Expense') {
+          const proj = data.projects.find((p) => p.id === t.projectId);
+          if (proj) proj.spentCents = Math.max(0, proj.spentCents - Math.abs(t.amountCents));
+        }
+      }
+
+      data.transactions = data.transactions.filter((t) => t.importId !== importId);
+      data.bankImports = data.bankImports.filter((b) => b.id !== importId);
+      data.auditLogs.unshift({
+        id: crypto.randomUUID(),
+        actorLabel,
+        action: 'bank.batch_deleted',
+        entityType: 'bank_import',
+        entityId: importId,
+        summary: `Deleted import batch ${batch.fileName} (${targets.length} rows)`,
+        createdAt: now,
+      });
+      return { deletedCount: targets.length };
+    });
+  }
+
+  async resetLedgerTransactions(
+    options: { resetAccountBalances: boolean; clearRules: boolean },
+    actorLabel: string,
+  ): Promise<{ deletedCount: number }> {
+    const now = new Date().toISOString();
+    if (this.pgPool) {
+      const client = await this.pgPool.connect();
+      try {
+        await client.query('BEGIN');
+        const rowsRes = await client.query<{
+          account_id: string | null;
+          project_id: string | null;
+          amount_cents: string;
+          tx_type: string;
+        }>('SELECT account_id, project_id, amount_cents, tx_type FROM transactions');
+
+        for (const row of rowsRes.rows) {
+          const amt = Number(row.amount_cents);
+          if (!options.resetAccountBalances && row.account_id) {
+            await client.query(
+              `UPDATE financial_accounts SET balance_cents = balance_cents - $1, updated_at = NOW() WHERE id = $2`,
+              [amt, row.account_id],
+            );
+          }
+          if (row.project_id && row.tx_type === 'Expense') {
+            await client.query(
+              `UPDATE projects SET spent_cents = GREATEST(0, spent_cents - $1), updated_at = NOW() WHERE id = $2`,
+              [Math.abs(amt), row.project_id],
+            );
+          }
+        }
+
+        if (options.resetAccountBalances) {
+          await client.query('UPDATE financial_accounts SET balance_cents = 0, updated_at = NOW()');
+        }
+
+        await client.query('DELETE FROM transactions');
+        await client.query('DELETE FROM bank_imports');
+        if (options.clearRules) {
+          await client.query('DELETE FROM categorization_rules');
+        }
+        await client.query(
+          `INSERT INTO audit_logs (actor_label, action, entity_type, entity_id, summary) VALUES ($1, $2, $3, $4, $5)`,
+          [
+            actorLabel,
+            'bank.ledger_reset',
+            'transaction',
+            'all',
+            `Cleared ${rowsRes.rows.length} ledger transactions${options.resetAccountBalances ? ' and zeroed account balances' : ''}`,
+          ],
+        );
+        await client.query('COMMIT');
+        return { deletedCount: rowsRes.rows.length };
+      } catch (err) {
+        await client.query('ROLLBACK');
+        throw err;
+      } finally {
+        client.release();
+      }
+    }
+
+    return this.withLocalMutation((data) => {
+      const deletedCount = data.transactions.length;
+      for (const t of data.transactions) {
+        if (!options.resetAccountBalances && t.accountId) {
+          const acc = data.accounts.find((a) => a.id === t.accountId);
+          if (acc) {
+            acc.balanceCents -= t.amountCents;
+            acc.updatedAt = now;
+          }
+        }
+        if (t.projectId && t.txType === 'Expense') {
+          const proj = data.projects.find((p) => p.id === t.projectId);
+          if (proj) proj.spentCents = Math.max(0, proj.spentCents - Math.abs(t.amountCents));
+        }
+      }
+      if (options.resetAccountBalances) {
+        for (const acc of data.accounts) {
+          acc.balanceCents = 0;
+          acc.updatedAt = now;
+        }
+      }
+      data.transactions = [];
+      data.bankImports = [];
+      if (options.clearRules) {
+        data.rules = [];
+      }
+      data.auditLogs.unshift({
+        id: crypto.randomUUID(),
+        actorLabel,
+        action: 'bank.ledger_reset',
+        entityType: 'transaction',
+        entityId: 'all',
+        summary: `Cleared ${deletedCount} ledger transactions${options.resetAccountBalances ? ' and zeroed account balances' : ''}`,
+        createdAt: now,
+      });
+      return { deletedCount };
     });
   }
 }

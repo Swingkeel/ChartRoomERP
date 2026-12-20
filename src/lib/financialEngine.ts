@@ -7,6 +7,7 @@ import type {
   Transaction,
   TransactionType,
 } from '../shared/types.ts';
+import { getDeductibleRatio } from './taxCategories.ts';
 
 export function formatCurrency(cents: number): string {
   const dollars = cents / 100;
@@ -39,12 +40,22 @@ export function computeFinancialStatements(
   let cogsCents = 0;
   let operatingExpensesCents = 0;
   let rdExpensesCents = 0;
+  let websiteAndSoftwareCents = 0;
+  let marketingExpensesCents = 0;
+  let payrollAndContractorCents = 0;
+  let facilitiesAndOverheadCents = 0;
+  let transfersExcludedCents = 0;
+  let transfersExcludedCount = 0;
   let equipmentPurchasesCents = 0;
 
   const categoryMap = new Map<string, { amountCents: number; type: TransactionType }>();
 
   for (const tx of transactions) {
-    if (tx.txType === 'Transfer') continue;
+    if (tx.txType === 'Transfer') {
+      transfersExcludedCents += Math.abs(tx.amountCents);
+      transfersExcludedCount += 1;
+      continue;
+    }
 
     if (tx.txType === 'Income') {
       const amt = Math.abs(tx.amountCents);
@@ -66,6 +77,15 @@ export function computeFinancialStatements(
         rdExpensesCents += amt;
       } else {
         operatingExpensesCents += amt;
+        if (tx.taxFlag === 'Website & Cloud Hosting' || tx.taxFlag === 'Software & SaaS') {
+          websiteAndSoftwareCents += amt;
+        } else if (tx.taxFlag === 'Advertising & Marketing') {
+          marketingExpensesCents += amt;
+        } else if (tx.taxFlag === 'Contract Labor / 1099' || tx.taxFlag === 'Payroll & Benefits') {
+          payrollAndContractorCents += amt;
+        } else {
+          facilitiesAndOverheadCents += amt;
+        }
       }
       const existing = categoryMap.get(tx.category) ?? { amountCents: 0, type: 'Expense' };
       existing.amountCents += amt;
@@ -108,7 +128,6 @@ export function computeFinancialStatements(
   const operatingOutflowCents = totalExpensesCents;
   const netCashFlowCents = operatingInflowCents - operatingOutflowCents - equipmentPurchasesCents;
 
-  // Estimate monthly burn across distinct months observed in expenses (min 1 month)
   const expenseMonths = new Set(
     transactions.filter((t) => t.txType === 'Expense').map((t) => t.txDate.slice(0, 7)),
   );
@@ -122,29 +141,50 @@ export function computeFinancialStatements(
   }
 
   // Tax Optimization Summary
-  const flagMap = new Map<TaxFlag, { amountCents: number; count: number }>();
+  const flagMap = new Map<TaxFlag, { amountCents: number; deductibleCents: number; count: number }>();
   let totalDeductibleCents = 0;
   let rdQualifiedCents = 0;
   let section179EquipmentCents = 0;
+  let websiteAndCloudCents = 0;
+  let contractLabor1099Cents = 0;
+  let mealsDeductibleCents = 0;
+  let professionalAndInsuranceCents = 0;
   let travelAndVehicleCents = 0;
   let homeOfficeCents = 0;
   let flaggedCount = 0;
 
   for (const tx of transactions) {
     if (!tx.isTaxDeductible || tx.txType === 'Income' || tx.txType === 'Transfer') continue;
-    const amt = Math.abs(tx.amountCents);
-    totalDeductibleCents += amt;
+    const rawAmt = Math.abs(tx.amountCents);
+    const ratio = getDeductibleRatio(tx.taxFlag);
+    const dedAmt = Math.round(rawAmt * ratio);
+    totalDeductibleCents += dedAmt;
+
     if (tx.taxFlag !== 'None') {
       flaggedCount += 1;
-      const prev = flagMap.get(tx.taxFlag) ?? { amountCents: 0, count: 0 };
-      prev.amountCents += amt;
+      const prev = flagMap.get(tx.taxFlag) ?? { amountCents: 0, deductibleCents: 0, count: 0 };
+      prev.amountCents += rawAmt;
+      prev.deductibleCents += dedAmt;
       prev.count += 1;
       flagMap.set(tx.taxFlag, prev);
     }
-    if (tx.taxFlag === 'R&D Activity') rdQualifiedCents += amt;
-    if (tx.taxFlag === 'Equipment / Section 179') section179EquipmentCents += amt;
-    if (tx.taxFlag === 'Travel Expense' || tx.taxFlag === 'Vehicle Expense') travelAndVehicleCents += amt;
-    if (tx.taxFlag === 'Home Office') homeOfficeCents += amt;
+
+    if (tx.taxFlag === 'R&D Activity') rdQualifiedCents += dedAmt;
+    if (tx.taxFlag === 'Equipment / Section 179') section179EquipmentCents += dedAmt;
+    if (tx.taxFlag === 'Website & Cloud Hosting' || tx.taxFlag === 'Software & SaaS') {
+      websiteAndCloudCents += dedAmt;
+    }
+    if (tx.taxFlag === 'Contract Labor / 1099') contractLabor1099Cents += dedAmt;
+    if (tx.taxFlag === 'Business Meals (50%)') mealsDeductibleCents += dedAmt;
+    if (tx.taxFlag === 'Legal & Professional' || tx.taxFlag === 'Business Insurance') {
+      professionalAndInsuranceCents += dedAmt;
+    }
+    if (tx.taxFlag === 'Travel Expense' || tx.taxFlag === 'Vehicle Expense') {
+      travelAndVehicleCents += dedAmt;
+    }
+    if (tx.taxFlag === 'Home Office' || tx.taxFlag === 'Facilities & Rent') {
+      homeOfficeCents += dedAmt;
+    }
   }
 
   return {
@@ -154,6 +194,12 @@ export function computeFinancialStatements(
       grossProfitCents,
       operatingExpensesCents,
       rdExpensesCents,
+      websiteAndSoftwareCents,
+      marketingExpensesCents,
+      payrollAndContractorCents,
+      facilitiesAndOverheadCents,
+      transfersExcludedCents,
+      transfersExcludedCount,
       netIncomeCents,
       categoryBreakdown: Array.from(categoryMap.entries())
         .map(([category, info]) => ({ category, amountCents: info.amountCents, type: info.type }))
@@ -180,12 +226,21 @@ export function computeFinancialStatements(
       totalDeductibleCents,
       rdQualifiedCents,
       section179EquipmentCents,
+      websiteAndCloudCents,
+      contractLabor1099Cents,
+      mealsDeductibleCents,
+      professionalAndInsuranceCents,
       travelAndVehicleCents,
       homeOfficeCents,
       flaggedCount,
       byFlag: Array.from(flagMap.entries())
-        .map(([flag, stats]) => ({ flag, amountCents: stats.amountCents, count: stats.count }))
-        .sort((a, b) => b.amountCents - a.amountCents),
+        .map(([flag, stats]) => ({
+          flag,
+          amountCents: stats.amountCents,
+          deductibleCents: stats.deductibleCents,
+          count: stats.count,
+        }))
+        .sort((a, b) => b.deductibleCents - a.deductibleCents),
     },
   };
 }

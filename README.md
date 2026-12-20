@@ -13,7 +13,7 @@ ChartroomERP replaces bloated legacy ERP suites with a fast, project-centered wo
 - **Project Backbone**: Projects connect customers, quotes, milestones, design reviews, risks, deliverables, engineering drawings, and expenses.
 - **CRM & Customer 360**: Unified view of accounts, contacts, quotes, communication logs, projects, documents, and invoices.
 - **Engineering Document Control**: CAD, drawings, PDFs, specifications, and test reports with revision increments (`A` -> `B` -> `C`), release workflows (`Draft` -> `In Review` -> `Released` -> `Obsolete`), and SHA-256 content-addressed file storage.
-- **Bank Import Automation**: Upload CSV or Excel (`.xlsx`/`.xls`) bank exports, auto-categorize transactions using learned vendor rules, detect duplicates, flag tax deductions (R&D, Section 179 Equipment, Materials/COGS, Travel, Home Office), and link costs directly to projects.
+- **Bank Import & Multi-Account Reconciliation**: Upload CSV, Excel (`.xlsx`/`.xls`), or OFX/QFX statements per Checking, Savings, or Credit Card account, automatically invert positive-charge credit card exports, link cross-account payments as non-expense transfers, build multi-condition categorization rules, and flag corporate CPA tax deductions (Website & Cloud Hosting, Software & SaaS, R&D §41, Section 179 Equipment, 1099 Contractors, 50% Meals, Materials/COGS).
 - **Financials & Tax Readiness**: Live P&L, Balance Sheet, Cash Flow / runway metrics, and CPA-ready tax deduction summaries.
 - **Role-Based Access Control (RBAC)**: Supports `admin`, `engineer`, `finance`, and `viewer` roles with `scrypt` password hashing and HMAC-SHA256 Bearer sessions.
 
@@ -73,13 +73,13 @@ npm run build
 
 ## Upgrades & Backups
 
-Run one command to back up PostgreSQL and document volumes, pull latest commits from GitHub, and rebuild the app container:
+Run one command to back up PostgreSQL and all persistent data volumes, pull latest commits from GitHub without overwriting local `.env` or data, and rebuild the stateless app container:
 
 ```bash
 ./scripts/upgrade.sh
 ```
 
-New SQL files in `db/migrations/` are automatically checksum-verified and applied inside PostgreSQL transactions on startup.
+New forward-only SQL files in `db/migrations/` are automatically checksum-verified and applied inside PostgreSQL transactions on startup.
 
 ---
 

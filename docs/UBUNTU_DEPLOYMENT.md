@@ -6,7 +6,7 @@ ChartroomERP strictly separates three layers so software upgrades never threaten
 
 1. **Application Code (`chartroom-app` container)**: Stateless Node.js + Express + React bundle rebuilt cleanly from Git source.
 2. **Relational Database (`chartroom-postgres` container)**: PostgreSQL 16 persisted in the named volume `chartroom_postgres_data`, evolved via forward-only SQL migrations in `db/migrations/`.
-3. **Document & Logo Storage (`chartroom_document_storage` volume)**: CAD files, drawings, PDFs, specifications, test reports, and custom workspace logos stored outside the database by SHA-256 content key at `/var/lib/chartroom/documents`.
+3. **Document, Logo & App Data Storage (`chartroom_document_storage` & `chartroom_app_data` volumes)**: CAD files, drawings, PDFs, specifications, test reports, custom workspace logos, and local runtime state stored outside the application container.
 
 ---
 
@@ -62,20 +62,25 @@ Open `http://<your-server-lan-or-vpn-ip>:3000` from any browser on your LAN or V
 
 ---
 
-## 5. Zero-Data-Loss Upgrades From GitHub
+## 5. Zero-Data-Loss Upgrades From AI Studio & GitHub
 
-Whenever you (or an AI coding tool like GitHub Copilot / Claude Code) push updates to your business repository, upgrade the server with one command:
+Whenever you add new modules or features in AI Studio (or via GitHub Copilot / Claude Code):
+
+1. **Push Updates to GitHub**: Click the **GitHub / Export to GitHub** button in AI Studio and select your existing business repository (`<your-business>/chartroom-erp`).
+   - If AI Studio creates a new branch or Pull Request on GitHub instead of pushing directly to `main`, open your repository on GitHub and click **Merge pull request** into `main` first.
+2. **Upgrade Your Linux Server**: Run one command in `/opt/chartroom-erp`:
 
 ```bash
 cd /opt/chartroom-erp
 ./scripts/upgrade.sh
 ```
 
-`upgrade.sh` automatically:
-1. Runs `./scripts/backup.sh` (PostgreSQL dump + Document Storage tarball + `SHA256SUMS`).
-2. Pulls the latest commits via `git pull --ff-only`.
-3. Rebuilds and restarts only the stateless `app` container (`docker compose up -d --build app`).
-4. Verifies `/api/health` after any new `db/migrations/*.sql` files apply automatically inside PostgreSQL transactions.
+`upgrade.sh` automatically protects your existing data by:
+1. Checking that you have no accidental local edits (while ignoring harmless `chmod +x` file-mode changes).
+2. Running `./scripts/backup.sh` across **PostgreSQL**, **Document Storage** (`chartroom_document_storage`), and **App Data** (`chartroom_app_data`) with `SHA256SUMS` verification.
+3. Pulling the latest commits from GitHub (`git -c core.fileMode=false pull --ff-only`).
+4. Rebuilding and restarting only the stateless `app` container (`docker compose up -d --build app`) while leaving your `.env` secrets and persistent data volumes untouched.
+5. Waiting for `/api/health` to confirm `status: "ok"` and verifying that new forward-only `db/migrations/*.sql` files applied cleanly inside PostgreSQL transactions (for example `0003_bank_reconciliation.sql`).
 
 ---
 
