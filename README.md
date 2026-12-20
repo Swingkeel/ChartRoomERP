@@ -57,7 +57,7 @@ For firewall rules (LAN/VPN allowlists), optional Nginx/Redis profiles, and disa
 When `POSTGRES_HOST` and `DATABASE_URL` are unset, ChartroomERP automatically runs against a local embedded JSON store (`./data/store.json`) and local document storage (`./data/documents`) for rapid development:
 
 ```bash
-npm install
+bun install --frozen-lockfile
 npm run dev
 ```
 

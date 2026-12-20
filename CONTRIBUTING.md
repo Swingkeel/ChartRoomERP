@@ -17,7 +17,7 @@ Thank you for contributing to ChartroomERP! Please read [AGENTS.md](./AGENTS.md)
 ## Development Workflow
 
 ```bash
-npm ci
+bun install --frozen-lockfile
 npm run lint
 npm test
 npm run build

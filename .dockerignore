@@ -1,0 +1,16 @@
+.git
+.github
+.aistudio
+.playwright-cli
+node_modules
+dist
+build
+coverage
+data
+backups
+.env
+.env.*
+!.env.example
+nginx/certs
+*.log
+.DS_Store
