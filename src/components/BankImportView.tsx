@@ -14,7 +14,14 @@ import {
 import { api } from '../lib/api.ts';
 import { computeTxDedupeHash, previewRuleMatchCount } from '../lib/bankEngine.ts';
 import { formatCurrency } from '../lib/financialEngine.ts';
-import { CORPORATE_CATEGORIES, getCategoryDef, TAX_FLAGS } from '../lib/taxCategories.ts';
+import {
+  canTypeBeTaxDeductible,
+  CORPORATE_CATEGORIES,
+  getCategoryDef,
+  normalizeTaxFlagForType,
+  TAX_FLAGS,
+  TRANSACTION_TYPES,
+} from '../lib/taxCategories.ts';
 import type {
   CategorizationRule,
   FinancialAccount,
@@ -86,6 +93,7 @@ export const BankImportView: React.FC<BankImportViewProps> = ({
   const [prefillRule, setPrefillRule] = useState<RuleDraftPrefill | null>(null);
   const [showRuleModal, setShowRuleModal] = useState(false);
   const [confirmDeleteRuleId, setConfirmDeleteRuleId] = useState<string | null>(null);
+  const [reviewFilter, setReviewFilter] = useState<'all' | 'needs_review'>('all');
 
   useEffect(() => {
     if (!accountId && workspace.accounts.length > 0) {
@@ -204,6 +212,9 @@ export const BankImportView: React.FC<BankImportViewProps> = ({
           matchedRuleId: r.matchedRuleId,
           matchedTransferId: r.matchedTransferId ?? null,
           projectId: r.suggestedProjectId,
+          confidenceLevel: r.confidenceLevel,
+          reviewStatus: r.reviewStatus,
+          confidenceReason: r.confidenceReason,
           dedupeHash: computeTxDedupeHash(
             r.txDate,
             r.amountCents,
@@ -277,6 +288,9 @@ export const BankImportView: React.FC<BankImportViewProps> = ({
 
   const transferCount = rows.filter((r) => r.include && r.txType === 'Transfer').length;
   const duplicateCount = rows.filter((r) => r.isDuplicate).length;
+  const needsReviewCount = rows.filter((r) => r.reviewStatus === 'needs_review').length;
+  const verifyCount = rows.filter((r) => r.confidenceLevel === 'medium' && r.reviewStatus !== 'verified').length;
+  const visibleRows = reviewFilter === 'needs_review' ? rows.filter((r) => r.reviewStatus === 'needs_review') : rows;
 
   return (
     <div className="space-y-6">
@@ -499,9 +513,24 @@ export const BankImportView: React.FC<BankImportViewProps> = ({
                 {rows.filter((r) => r.include).length} selected for {selectedAccount?.name ?? 'Ledger'}
                 {transferCount > 0 ? ` · ${transferCount} linked non-expense transfer${transferCount === 1 ? '' : 's'}` : ''}
                 {duplicateCount > 0 ? ` · ${duplicateCount} duplicate skipped` : ''}
+                {needsReviewCount > 0 ? ` · ${needsReviewCount} needs review` : ''}
+                {verifyCount > 0 ? ` · ${verifyCount} verify` : ''}
               </p>
             </div>
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {needsReviewCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setReviewFilter((f) => (f === 'needs_review' ? 'all' : 'needs_review'))}
+                  className={`px-3 py-2 text-xs font-medium rounded-lg border cursor-pointer whitespace-nowrap ${
+                    reviewFilter === 'needs_review'
+                      ? 'border-amber-400 bg-amber-50 text-amber-900 dark:border-amber-700 dark:bg-amber-950/50 dark:text-amber-200'
+                      : 'border-amber-200 bg-white text-amber-800 dark:border-amber-900 dark:bg-slate-950 dark:text-amber-300'
+                  }`}
+                >
+                  {reviewFilter === 'needs_review' ? 'Show All Rows' : `Needs Review (${needsReviewCount})`}
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => {
@@ -527,19 +556,20 @@ export const BankImportView: React.FC<BankImportViewProps> = ({
             <table className="w-full text-left border-collapse text-xs">
               <thead>
                 <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-500 font-medium">
-                  <th className="py-2.5 pl-4 pr-2">Post</th>
-                  <th className="py-2.5 px-2">Date</th>
-                  <th className="py-2.5 px-2">Vendor &amp; Match</th>
-                  <th className="py-2.5 px-2">Category</th>
-                  <th className="py-2.5 px-2">Tax Flag</th>
-                  <th className="py-2.5 px-2">Project</th>
-                  <th className="py-2.5 px-2 text-center">Learn</th>
-                  <th className="py-2.5 px-2 text-center">Rule</th>
-                  <th className="py-2.5 pl-2 pr-4 text-right">Amount</th>
+                  <th className="py-2.5 pl-3 pr-1.5">Post</th>
+                  <th className="py-2.5 px-1.5 whitespace-nowrap">Date</th>
+                  <th className="py-2.5 px-1.5">Vendor &amp; Match</th>
+                  <th className="py-2.5 px-1.5">Type</th>
+                  <th className="py-2.5 px-1.5">Category</th>
+                  <th className="py-2.5 px-1.5">Tax Flag</th>
+                  <th className="py-2.5 px-1.5">Project</th>
+                  <th className="py-2.5 px-1 text-center">Learn</th>
+                  <th className="py-2.5 px-1 text-center">Rule</th>
+                  <th className="py-2.5 pl-1.5 pr-3 text-right whitespace-nowrap">Amount</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                {rows.map((row) => (
+                {visibleRows.map((row) => (
                   <tr
                     key={row.tempId}
                     className={
@@ -550,7 +580,7 @@ export const BankImportView: React.FC<BankImportViewProps> = ({
                           : ''
                     }
                   >
-                    <td className="py-3 pl-4 pr-2">
+                    <td className="py-3 pl-3 pr-1.5">
                       <input
                         type="checkbox"
                         checked={row.include}
@@ -558,8 +588,8 @@ export const BankImportView: React.FC<BankImportViewProps> = ({
                         aria-label={`Include ${row.vendorName}`}
                       />
                     </td>
-                    <td className="py-3 px-2 font-mono tabular-nums whitespace-nowrap">{row.txDate}</td>
-                    <td className="py-3 px-2 max-w-[205px]">
+                    <td className="py-3 px-1.5 font-mono tabular-nums whitespace-nowrap">{row.txDate}</td>
+                    <td className="py-3 px-1.5 max-w-[195px]">
                       <div className="font-medium text-slate-900 dark:text-slate-100 truncate">
                         {row.vendorName}
                         {row.isRecurring ? ' · Recurring' : ''}
@@ -572,13 +602,62 @@ export const BankImportView: React.FC<BankImportViewProps> = ({
                           <span className="truncate">Linked with {row.matchedTransferSummary}</span>
                         </div>
                       ) : (
-                        <div className="text-sky-700 dark:text-sky-400 mt-0.5 flex items-center gap-1">
-                          <Sparkles className="w-3 h-3 shrink-0" />
-                          <span className="truncate">{row.matchReason}</span>
+                        <div className="mt-0.5 flex items-center gap-1 min-w-0">
+                          <span
+                            title={row.confidenceReason || row.matchReason}
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-medium shrink-0 ${
+                              row.reviewStatus === 'needs_review'
+                                ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/70 dark:text-amber-300'
+                                : row.reviewStatus === 'verified'
+                                  ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-300'
+                                  : 'bg-sky-100 text-sky-800 dark:bg-sky-950/70 dark:text-sky-300'
+                            }`}
+                          >
+                            {row.reviewStatus === 'needs_review'
+                              ? 'Needs Review'
+                              : row.reviewStatus === 'verified'
+                                ? 'Verified'
+                                : 'Verify'}
+                          </span>
+                          <Sparkles className="w-3 h-3 shrink-0 text-slate-400" />
+                          <span className="text-slate-500 truncate" title={row.confidenceReason || row.matchReason}>
+                            {row.confidenceReason || row.matchReason}
+                          </span>
                         </div>
                       )}
                     </td>
-                    <td className="py-3 px-2">
+                    <td className="py-3 px-1.5">
+                      <select
+                        value={row.txType}
+                        onChange={(e) => {
+                          const nextType = e.target.value as TransactionType;
+                          const normalized = normalizeTaxFlagForType(
+                            nextType,
+                            row.taxFlag,
+                            row.isTaxDeductible,
+                            row.amountCents,
+                          );
+                          updateRow(row.tempId, {
+                            txType: nextType,
+                            taxFlag: normalized.taxFlag,
+                            isTaxDeductible: normalized.isTaxDeductible,
+                            learnRule: canTypeBeTaxDeductible(nextType),
+                            confidenceLevel: 'high',
+                            reviewStatus: 'verified',
+                            confidenceReason: 'Manually reviewed before posting',
+                          });
+                        }}
+                        aria-label={`Type for ${row.vendorName}`}
+                        className="w-[88px] px-1.5 py-1 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md"
+                      >
+                        {TRANSACTION_TYPES.map((t) => (
+                          <option key={t} value={t}>
+                            {t}
+                          </option>
+                        ))}
+                      </select>
+                    </td>
+                    <td className="py-3 px-1.5">
                       <select
                         value={categoryOptions.includes(row.category) ? row.category : 'General Operating'}
                         onChange={(e) => {
@@ -587,21 +666,25 @@ export const BankImportView: React.FC<BankImportViewProps> = ({
                           const nextType: TransactionType =
                             def?.defaultTxType ??
                             (row.amountCents > 0 ? 'Income' : 'Expense');
-                          const nextTaxFlag: TaxFlag =
-                            nextType === 'Transfer' || nextType === 'Income'
-                              ? 'None'
-                              : def?.defaultTaxFlag ?? row.taxFlag;
+                          const normalized = normalizeTaxFlagForType(
+                            nextType,
+                            def?.defaultTaxFlag ?? row.taxFlag,
+                            def?.isTaxDeductible ?? row.isTaxDeductible,
+                            row.amountCents,
+                          );
                           updateRow(row.tempId, {
                             category: val,
                             txType: nextType,
-                            taxFlag: nextTaxFlag,
-                            isTaxDeductible:
-                              nextType !== 'Transfer' && nextType !== 'Income' && nextTaxFlag !== 'None',
-                            learnRule: nextType === 'Expense' || nextType === 'Asset',
+                            taxFlag: normalized.taxFlag,
+                            isTaxDeductible: normalized.isTaxDeductible,
+                            learnRule: canTypeBeTaxDeductible(nextType),
+                            confidenceLevel: 'high',
+                            reviewStatus: 'verified',
+                            confidenceReason: 'Manually confirmed before posting',
                           });
                         }}
                         aria-label={`Category for ${row.vendorName}`}
-                        className="w-[160px] px-2 py-1 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md"
+                        className="w-[140px] px-1.5 py-1 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md"
                       >
                         {categoryOptions.map((c) => (
                           <option key={c} value={c}>
@@ -610,22 +693,37 @@ export const BankImportView: React.FC<BankImportViewProps> = ({
                         ))}
                       </select>
                     </td>
-                    <td className="py-3 px-2">
-                      {row.txType === 'Transfer' || row.txType === 'Income' ? (
-                        <span className="text-slate-500 whitespace-nowrap">
-                          {row.txType === 'Transfer' ? 'Transfer (Excluded)' : 'Income'}
+                    <td className="py-3 px-1.5">
+                      {!canTypeBeTaxDeductible(row.txType) ? (
+                        <span className="text-slate-500 whitespace-nowrap text-[11px]">
+                          {row.taxFlag === 'Non-Taxable Inflow'
+                            ? 'Non-Taxable Inflow'
+                            : row.txType === 'Transfer'
+                              ? 'Transfer (Excl.)'
+                              : row.txType === 'Refund'
+                                ? 'Expense Offset'
+                                : row.txType}
                         </span>
                       ) : (
                         <select
                           value={row.taxFlag}
-                          onChange={(e) =>
+                          onChange={(e) => {
+                            const nextFlag = e.target.value as TaxFlag;
+                            const normalized = normalizeTaxFlagForType(
+                              row.txType,
+                              nextFlag,
+                              nextFlag !== 'None',
+                              row.amountCents,
+                            );
                             updateRow(row.tempId, {
-                              taxFlag: e.target.value as TaxFlag,
-                              isTaxDeductible: e.target.value !== 'None',
-                            })
-                          }
+                              taxFlag: normalized.taxFlag,
+                              isTaxDeductible: normalized.isTaxDeductible,
+                              confidenceLevel: 'high',
+                              reviewStatus: 'verified',
+                            });
+                          }}
                           aria-label={`Tax flag for ${row.vendorName}`}
-                          className="w-[148px] px-2 py-1 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md"
+                          className="w-[132px] px-1.5 py-1 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md"
                         >
                           {TAX_FLAGS.map((tf) => (
                             <option key={tf} value={tf}>
@@ -635,13 +733,13 @@ export const BankImportView: React.FC<BankImportViewProps> = ({
                         </select>
                       )}
                     </td>
-                    <td className="py-3 px-2">
+                    <td className="py-3 px-1.5">
                       <select
                         value={row.suggestedProjectId ?? ''}
                         disabled={row.txType === 'Transfer'}
                         onChange={(e) => updateRow(row.tempId, { suggestedProjectId: e.target.value || null })}
                         aria-label={`Project for ${row.vendorName}`}
-                        className="w-[82px] px-2 py-1 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md disabled:opacity-50"
+                        className="w-[88px] px-1.5 py-1 bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-md disabled:opacity-50"
                       >
                         <option value="">General</option>
                         {workspace.projects.map((p) => (
@@ -651,16 +749,16 @@ export const BankImportView: React.FC<BankImportViewProps> = ({
                         ))}
                       </select>
                     </td>
-                    <td className="py-3 px-2 text-center">
+                    <td className="py-3 px-1 text-center">
                       <input
                         type="checkbox"
                         checked={row.learnRule}
-                        disabled={row.txType === 'Income' || row.txType === 'Transfer'}
+                        disabled={!canTypeBeTaxDeductible(row.txType)}
                         onChange={(e) => updateRow(row.tempId, { learnRule: e.target.checked })}
                         aria-label={`Learn rule for ${row.vendorName}`}
                       />
                     </td>
-                    <td className="py-3 px-2 text-center">
+                    <td className="py-3 px-1 text-center">
                       <button
                         type="button"
                         onClick={() => {
@@ -680,13 +778,13 @@ export const BankImportView: React.FC<BankImportViewProps> = ({
                         }}
                         aria-label={`Save custom rule for ${row.vendorName}`}
                         title="Create custom rule from this row"
-                        className="p-1.5 text-slate-600 hover:text-sky-700 dark:text-slate-400 dark:hover:text-sky-400 rounded-md border border-slate-200 dark:border-slate-800 cursor-pointer"
+                        className="p-1 text-slate-600 hover:text-sky-700 dark:text-slate-400 dark:hover:text-sky-400 rounded-md border border-slate-200 dark:border-slate-800 cursor-pointer"
                       >
                         <SlidersHorizontal className="w-3.5 h-3.5" />
                       </button>
                     </td>
                     <td
-                      className={`py-3 pl-2 pr-4 text-right font-mono tabular-nums font-medium whitespace-nowrap ${
+                      className={`py-3 pl-1.5 pr-3 text-right font-mono tabular-nums font-medium whitespace-nowrap ${
                         row.txType === 'Transfer'
                           ? 'text-slate-500'
                           : row.amountCents >= 0

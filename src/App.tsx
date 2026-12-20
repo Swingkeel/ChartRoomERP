@@ -59,6 +59,23 @@ export default function App() {
   }, [activeBranding.companyName]);
 
   useEffect(() => {
+    const existing = document.getElementById('app-favicon') as HTMLLinkElement | null;
+    if (activeBranding.logoUrl) {
+      if (existing) {
+        existing.href = activeBranding.logoUrl;
+      } else {
+        const link = document.createElement('link');
+        link.id = 'app-favicon';
+        link.rel = 'icon';
+        link.href = activeBranding.logoUrl;
+        document.head.appendChild(link);
+      }
+    } else if (existing) {
+      existing.remove();
+    }
+  }, [activeBranding.logoUrl]);
+
+  useEffect(() => {
     api
       .getAuthStatus()
       .then((res) => {

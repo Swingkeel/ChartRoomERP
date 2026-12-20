@@ -792,6 +792,11 @@ async function startServer() {
         res.status(400).json({ error: 'Category is required.' });
         return;
       }
+      const allowedTxTypes = ['Income', 'Expense', 'Asset', 'Transfer', 'Equity', 'Liability', 'Refund'];
+      if (txType !== undefined && !allowedTxTypes.includes(String(txType))) {
+        res.status(400).json({ error: 'Invalid transaction type.' });
+        return;
+      }
       const rule = await store.createRule(
         {
           vendorPattern: vendorPattern.trim(),
@@ -819,6 +824,11 @@ async function startServer() {
 
   app.patch('/api/v1/rules/:id', authenticateRequest, requireRoles(['admin', 'finance']), async (req: AuthenticatedRequest, res) => {
     try {
+      const allowedTxTypes = ['Income', 'Expense', 'Asset', 'Transfer', 'Equity', 'Liability', 'Refund'];
+      if (req.body?.txType !== undefined && !allowedTxTypes.includes(String(req.body.txType))) {
+        res.status(400).json({ error: 'Invalid transaction type.' });
+        return;
+      }
       const rule = await store.updateRule(String(req.params.id), req.body ?? {}, req.authUser!.fullName);
       res.json({ ok: true, rule });
     } catch (error) {
@@ -846,7 +856,22 @@ async function startServer() {
 
   app.patch('/api/v1/transactions/:id', authenticateRequest, requireRoles(['admin', 'finance']), async (req: AuthenticatedRequest, res) => {
     try {
-      const { category, taxFlag, isTaxDeductible, txType, accountId, projectId } = req.body ?? {};
+      const { category, taxFlag, isTaxDeductible, txType, accountId, projectId, confidenceLevel, reviewStatus, confidenceReason } = req.body ?? {};
+      const allowedTxTypes = ['Income', 'Expense', 'Asset', 'Transfer', 'Equity', 'Liability', 'Refund'];
+      const allowedConfidence = ['high', 'medium', 'low'];
+      const allowedReview = ['verified', 'needs_review', 'ok'];
+      if (txType !== undefined && !allowedTxTypes.includes(String(txType))) {
+        res.status(400).json({ error: 'Invalid transaction type.' });
+        return;
+      }
+      if (confidenceLevel !== undefined && !allowedConfidence.includes(String(confidenceLevel))) {
+        res.status(400).json({ error: 'Invalid confidence level.' });
+        return;
+      }
+      if (reviewStatus !== undefined && !allowedReview.includes(String(reviewStatus))) {
+        res.status(400).json({ error: 'Invalid review status.' });
+        return;
+      }
       await store.updateTransactionCategory(
         String(req.params.id),
         {
@@ -856,6 +881,9 @@ async function startServer() {
           txType,
           accountId,
           projectId,
+          confidenceLevel,
+          reviewStatus,
+          confidenceReason: typeof confidenceReason === 'string' ? confidenceReason : undefined,
         },
         req.authUser!.fullName,
       );

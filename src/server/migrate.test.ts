@@ -19,7 +19,8 @@ test('db/migrations files are lexically ordered and strictly additive (no DROP T
   assert.ok(files.includes('0001_initial_schema.sql'));
   assert.ok(files.includes('0002_workspace_settings.sql'));
   assert.ok(files.includes('0003_bank_reconciliation.sql'));
-  assert.equal(files[files.length - 1], '0003_bank_reconciliation.sql');
+  assert.ok(files.includes('0004_equity_liability_review.sql'));
+  assert.equal(files[files.length - 1], '0004_equity_liability_review.sql');
 
   for (const file of files) {
     const sql = await fs.readFile(path.join(MIGRATIONS_DIR, file), 'utf8');
@@ -64,9 +65,9 @@ test('runPostgresMigrations skips previously applied migrations and applies only
 
   const result = await runPostgresMigrations(mockPool as never, MIGRATIONS_DIR);
   assert.deepEqual(result.skipped, ['0001_initial_schema.sql', '0002_workspace_settings.sql']);
-  assert.deepEqual(result.applied, ['0003_bank_reconciliation.sql']);
-  assert.equal(result.latestMigration, '0003_bank_reconciliation.sql');
-  assert.equal(result.totalMigrations, 3);
+  assert.deepEqual(result.applied, ['0003_bank_reconciliation.sql', '0004_equity_liability_review.sql']);
+  assert.equal(result.latestMigration, '0004_equity_liability_review.sql');
+  assert.equal(result.totalMigrations, 4);
   assert.equal(txLog[0], 'BEGIN');
   assert.ok(txLog.includes('COMMIT'));
   assert.equal(txLog[txLog.length - 1], 'RELEASE');
@@ -126,5 +127,5 @@ test('runPostgresMigrationsWithRetry retries transient PostgreSQL startup errors
     retryDelayMs: 5,
   });
   assert.equal(attempts, 3);
-  assert.equal(result.applied.length, 3);
+  assert.equal(result.applied.length, 4);
 });

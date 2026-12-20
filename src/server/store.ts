@@ -12,6 +12,7 @@ import {
   verifyRasterMagicBytes,
 } from '../lib/branding.ts';
 import { matchesCategorizationRule } from '../lib/bankEngine.ts';
+import { normalizeTaxFlagForType } from '../lib/taxCategories.ts';
 import type {
   AuditLogEntry,
   AuthStatusResponse,
@@ -140,7 +141,7 @@ export class ChartroomStore {
     return {
       storageBackend: this.backend,
       documentStoragePath: this.documentDir,
-      version: '1.1.0',
+      version: '1.2.0',
       apiVersion: 'v1',
       latestMigration: this.latestMigration,
       migrationCount: this.migrationCount,
@@ -195,7 +196,12 @@ export class ChartroomStore {
       invoices: parsed.invoices ?? [],
       bills: parsed.bills ?? [],
       rules: parsed.rules ?? [],
-      transactions: parsed.transactions ?? [],
+      transactions: (parsed.transactions ?? []).map((tx) => ({
+        ...tx,
+        confidenceLevel: tx.confidenceLevel ?? 'high',
+        reviewStatus: tx.reviewStatus ?? 'ok',
+        confidenceReason: tx.confidenceReason ?? '',
+      })),
       bankImports: parsed.bankImports ?? [],
       auditLogs: parsed.auditLogs ?? [],
     };
@@ -1022,6 +1028,9 @@ export class ChartroomStore {
           matchReason: tx.match_reason,
           ruleId: tx.rule_id,
           transferPairId: tx.transfer_pair_id ?? null,
+          confidenceLevel: tx.confidence_level ?? 'high',
+          reviewStatus: tx.review_status ?? 'ok',
+          confidenceReason: tx.confidence_reason ?? '',
           status: tx.status,
           dedupeHash: tx.dedupe_hash,
           createdAt: new Date(tx.created_at).toISOString(),
@@ -1741,6 +1750,9 @@ export class ChartroomStore {
       projectId: string | null;
       dedupeHash: string;
       learnRule: boolean;
+      confidenceLevel?: Transaction['confidenceLevel'];
+      reviewStatus?: Transaction['reviewStatus'];
+      confidenceReason?: string;
     }>;
     importedBy: string;
   }): Promise<{ importedCount: number; rulesLearnedCount: number; transfersLinkedCount: number }> {
@@ -1809,28 +1821,35 @@ export class ChartroomStore {
 
           const newTxId = crypto.randomUUID();
           const partnerId = r.matchedTransferId ?? null;
+          const normalized = normalizeTaxFlagForType(r.txType, r.taxFlag, r.isTaxDeductible, r.amountCents);
+          const confLevel = partnerId ? 'high' : r.confidenceLevel ?? (ruleId ? 'high' : 'medium');
+          const revStatus = partnerId ? 'verified' : r.reviewStatus ?? (ruleId ? 'verified' : 'ok');
+          const confReason = r.confidenceReason ?? (partnerId ? 'Linked cross-account transfer' : '');
           const insertRes = await client.query<{ id: string }>(
-            `INSERT INTO transactions (id, import_id, account_id, project_id, tx_date, raw_description, vendor_name, amount_cents, tx_type, category, is_tax_deductible, tax_flag, is_recurring, match_reason, rule_id, transfer_pair_id, status, dedupe_hash, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+            `INSERT INTO transactions (id, import_id, account_id, project_id, tx_date, raw_description, vendor_name, amount_cents, tx_type, category, is_tax_deductible, tax_flag, is_recurring, match_reason, rule_id, transfer_pair_id, confidence_level, review_status, confidence_reason, status, dedupe_hash, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
              ON CONFLICT (dedupe_hash) DO NOTHING
              RETURNING id`,
             [
               newTxId,
               importId,
               input.accountId,
-              r.txType === 'Transfer' ? null : r.projectId,
+              r.txType === 'Transfer' || r.txType === 'Equity' || r.txType === 'Liability' ? null : r.projectId,
               r.txDate,
               r.rawDescription,
               r.vendorName,
               r.amountCents,
               r.txType,
               r.category,
-              r.txType === 'Transfer' || r.txType === 'Income' ? false : r.isTaxDeductible,
-              r.txType === 'Transfer' || r.txType === 'Income' ? 'None' : r.taxFlag,
+              normalized.isTaxDeductible,
+              normalized.taxFlag,
               r.isRecurring,
               r.matchReason,
               ruleId,
               partnerId,
+              confLevel,
+              revStatus,
+              confReason,
               partnerId ? 'Reconciled' : 'Approved',
               r.dedupeHash,
               now,
@@ -1855,7 +1874,7 @@ export class ChartroomStore {
               }
               await client.query(
                 `UPDATE transactions
-                 SET transfer_pair_id = $1, tx_type = 'Transfer', category = $2, is_tax_deductible = FALSE, tax_flag = 'None', project_id = NULL, status = 'Reconciled'
+                 SET transfer_pair_id = $1, tx_type = 'Transfer', category = $2, is_tax_deductible = FALSE, tax_flag = 'None', project_id = NULL, confidence_level = 'high', review_status = 'verified', confidence_reason = 'Linked cross-account transfer', status = 'Reconciled'
                  WHERE id = $3`,
                 [newTxId, r.category, partnerId],
               );
@@ -1954,11 +1973,12 @@ export class ChartroomStore {
 
         const newTxId = crypto.randomUUID();
         const partnerId = r.matchedTransferId ?? null;
+        const normalized = normalizeTaxFlagForType(r.txType, r.taxFlag, r.isTaxDeductible, r.amountCents);
         const tx: Transaction = {
           id: newTxId,
           importId,
           accountId: input.accountId,
-          projectId: r.txType === 'Transfer' ? null : r.projectId,
+          projectId: r.txType === 'Transfer' || r.txType === 'Equity' || r.txType === 'Liability' ? null : r.projectId,
           companyId: null,
           txDate: r.txDate,
           rawDescription: r.rawDescription,
@@ -1966,12 +1986,15 @@ export class ChartroomStore {
           amountCents: r.amountCents,
           txType: r.txType,
           category: r.category,
-          isTaxDeductible: r.txType === 'Transfer' || r.txType === 'Income' ? false : r.isTaxDeductible,
-          taxFlag: r.txType === 'Transfer' || r.txType === 'Income' ? 'None' : r.taxFlag,
+          isTaxDeductible: normalized.isTaxDeductible,
+          taxFlag: normalized.taxFlag,
           isRecurring: r.isRecurring,
           matchReason: r.matchReason,
           ruleId,
           transferPairId: partnerId,
+          confidenceLevel: partnerId ? 'high' : r.confidenceLevel ?? (ruleId ? 'high' : 'medium'),
+          reviewStatus: partnerId ? 'verified' : r.reviewStatus ?? (ruleId ? 'verified' : 'ok'),
+          confidenceReason: r.confidenceReason ?? (partnerId ? 'Linked cross-account transfer' : ''),
           status: partnerId ? 'Reconciled' : 'Approved',
           dedupeHash: r.dedupeHash,
           createdAt: now,
@@ -1992,6 +2015,9 @@ export class ChartroomStore {
             partner.isTaxDeductible = false;
             partner.taxFlag = 'None';
             partner.projectId = null;
+            partner.confidenceLevel = 'high';
+            partner.reviewStatus = 'verified';
+            partner.confidenceReason = 'Linked cross-account transfer';
             partner.status = 'Reconciled';
             transfersLinkedCount += 1;
           }
@@ -2065,6 +2091,7 @@ export class ChartroomStore {
   ): Promise<CategorizationRule> {
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
+    const normalized = normalizeTaxFlagForType(input.txType, input.taxFlag, input.isTaxDeductible);
     const rule: CategorizationRule = {
       id,
       vendorPattern: input.vendorPattern.trim(),
@@ -2072,8 +2099,8 @@ export class ChartroomStore {
       normalizedVendor: input.normalizedVendor.trim() || input.vendorPattern.trim(),
       category: input.category,
       txType: input.txType,
-      isTaxDeductible: input.txType === 'Transfer' || input.txType === 'Income' ? false : input.isTaxDeductible,
-      taxFlag: input.txType === 'Transfer' || input.txType === 'Income' ? 'None' : input.taxFlag,
+      isTaxDeductible: normalized.isTaxDeductible,
+      taxFlag: normalized.taxFlag,
       accountId: input.accountId || null,
       direction: input.direction || 'any',
       minAmountCents: input.minAmountCents ?? null,
@@ -2159,8 +2186,13 @@ export class ChartroomStore {
       if (existingRes.rows.length === 0) throw new Error('Rule not found.');
       const cur = existingRes.rows[0];
       const nextTxType = patch.txType ?? cur.tx_type;
-      const nextIsDed = nextTxType === 'Transfer' || nextTxType === 'Income' ? false : patch.isTaxDeductible ?? cur.is_tax_deductible;
-      const nextFlag = nextTxType === 'Transfer' || nextTxType === 'Income' ? 'None' : patch.taxFlag ?? cur.tax_flag;
+      const normalized = normalizeTaxFlagForType(
+        nextTxType,
+        patch.taxFlag ?? cur.tax_flag,
+        patch.isTaxDeductible ?? cur.is_tax_deductible,
+      );
+      const nextIsDed = normalized.isTaxDeductible;
+      const nextFlag = normalized.taxFlag;
       const res = await this.pgPool.query(
         `UPDATE categorization_rules
          SET vendor_pattern = $1,
@@ -2241,10 +2273,9 @@ export class ChartroomStore {
       if (patch.priority !== undefined) rule.priority = patch.priority;
       if (patch.explanation !== undefined) rule.explanation = patch.explanation.trim();
       if (patch.isActive !== undefined) rule.isActive = patch.isActive;
-      if (rule.txType === 'Transfer' || rule.txType === 'Income') {
-        rule.isTaxDeductible = false;
-        rule.taxFlag = 'None';
-      }
+      const normalized = normalizeTaxFlagForType(rule.txType, rule.taxFlag, rule.isTaxDeductible);
+      rule.isTaxDeductible = normalized.isTaxDeductible;
+      rule.taxFlag = normalized.taxFlag;
       data.rules.sort((a, b) => (b.priority ?? 100) - (a.priority ?? 100) || b.confidenceHits - a.confidenceHits);
       data.auditLogs.unshift({
         id: crypto.randomUUID(),
@@ -2303,15 +2334,17 @@ export class ChartroomStore {
         matchesCategorizationRule(rule, tx.rawDescription, tx.vendorName, tx.amountCents, tx.accountId),
       );
       if (!matched) continue;
-      const nextIsDed = matched.txType === 'Transfer' || matched.txType === 'Income' ? false : matched.isTaxDeductible;
-      const nextFlag = matched.txType === 'Transfer' || matched.txType === 'Income' ? 'None' : matched.taxFlag;
+      const normalized = normalizeTaxFlagForType(matched.txType, matched.taxFlag, matched.isTaxDeductible, tx.amountCents);
+      const nextIsDed = normalized.isTaxDeductible;
+      const nextFlag = normalized.taxFlag;
       if (
         tx.category !== matched.category ||
         tx.txType !== matched.txType ||
         tx.taxFlag !== nextFlag ||
         tx.isTaxDeductible !== nextIsDed ||
         tx.vendorName !== matched.normalizedVendor ||
-        tx.ruleId !== matched.id
+        tx.ruleId !== matched.id ||
+        tx.reviewStatus !== 'verified'
       ) {
         updates.push({ tx, matched });
       }
@@ -2325,12 +2358,13 @@ export class ChartroomStore {
       try {
         await client.query('BEGIN');
         for (const { tx, matched } of updates) {
-          const nextIsDed = matched.txType === 'Transfer' || matched.txType === 'Income' ? false : matched.isTaxDeductible;
-          const nextFlag = matched.txType === 'Transfer' || matched.txType === 'Income' ? 'None' : matched.taxFlag;
+          const normalized = normalizeTaxFlagForType(matched.txType, matched.taxFlag, matched.isTaxDeductible, tx.amountCents);
+          const nextIsDed = normalized.isTaxDeductible;
+          const nextFlag = normalized.taxFlag;
           const nextProjectId = matched.projectId ?? tx.projectId ?? null;
           await client.query(
             `UPDATE transactions
-             SET vendor_name = $1, category = $2, tx_type = $3, is_tax_deductible = $4, tax_flag = $5, project_id = $6, rule_id = $7, match_reason = $8
+             SET vendor_name = $1, category = $2, tx_type = $3, is_tax_deductible = $4, tax_flag = $5, project_id = $6, rule_id = $7, match_reason = $8, confidence_level = 'high', review_status = 'verified', confidence_reason = $10
              WHERE id = $9`,
             [
               matched.normalizedVendor,
@@ -2342,6 +2376,7 @@ export class ChartroomStore {
               matched.id,
               `Applied rule "${matched.normalizedVendor}"`,
               tx.id,
+              `Matched custom rule "${matched.normalizedVendor}"`,
             ],
           );
         }
@@ -2364,13 +2399,17 @@ export class ChartroomStore {
       for (const tx of data.transactions) {
         const matched = updateMap.get(tx.id);
         if (!matched) continue;
+        const normalized = normalizeTaxFlagForType(matched.txType, matched.taxFlag, matched.isTaxDeductible, tx.amountCents);
         tx.vendorName = matched.normalizedVendor;
         tx.category = matched.category;
         tx.txType = matched.txType;
-        tx.isTaxDeductible = matched.txType === 'Transfer' || matched.txType === 'Income' ? false : matched.isTaxDeductible;
-        tx.taxFlag = matched.txType === 'Transfer' || matched.txType === 'Income' ? 'None' : matched.taxFlag;
+        tx.isTaxDeductible = normalized.isTaxDeductible;
+        tx.taxFlag = normalized.taxFlag;
         if (matched.projectId) tx.projectId = matched.projectId;
         tx.ruleId = matched.id;
+        tx.confidenceLevel = 'high';
+        tx.reviewStatus = 'verified';
+        tx.confidenceReason = `Matched custom rule "${matched.normalizedVendor}"`;
         tx.matchReason = `Applied rule "${matched.normalizedVendor}"`;
       }
       data.auditLogs.unshift({
@@ -2398,6 +2437,9 @@ export class ChartroomStore {
       txType?: Transaction['txType'];
       accountId?: string | null;
       projectId?: string | null;
+      confidenceLevel?: Transaction['confidenceLevel'];
+      reviewStatus?: Transaction['reviewStatus'];
+      confidenceReason?: string;
     },
     actorLabel: string,
   ): Promise<void> {
@@ -2405,21 +2447,34 @@ export class ChartroomStore {
       const existingRes = await this.pgPool.query('SELECT * FROM transactions WHERE id = $1', [txId]);
       if (existingRes.rows.length === 0) throw new Error('Transaction not found.');
       const cur = existingRes.rows[0];
-      const nextTxType = patch.txType ?? cur.tx_type;
-      const nextFlag = nextTxType === 'Transfer' || nextTxType === 'Income' ? 'None' : patch.taxFlag;
-      const nextDed = nextTxType === 'Transfer' || nextTxType === 'Income' ? false : patch.isTaxDeductible;
+      const nextTxType = (patch.txType ?? cur.tx_type) as Transaction['txType'];
+      const normalized = normalizeTaxFlagForType(
+        nextTxType,
+        patch.taxFlag,
+        patch.isTaxDeductible,
+        Number(cur.amount_cents),
+      );
+      const nextConfidence = patch.confidenceLevel ?? 'high';
+      const nextReview = patch.reviewStatus ?? 'verified';
+      const nextReason =
+        patch.confidenceReason !== undefined
+          ? patch.confidenceReason
+          : `Verified manually by ${actorLabel}`;
       await this.pgPool.query(
         `UPDATE transactions
-         SET category = $1, tax_flag = $2, is_tax_deductible = $3, tx_type = $4, account_id = $5, project_id = $6, match_reason = $7
-         WHERE id = $8`,
+         SET category = $1, tax_flag = $2, is_tax_deductible = $3, tx_type = $4, account_id = $5, project_id = $6, match_reason = $7, confidence_level = $8, review_status = $9, confidence_reason = $10
+         WHERE id = $11`,
         [
           patch.category,
-          nextFlag,
-          nextDed,
+          normalized.taxFlag,
+          normalized.isTaxDeductible,
           nextTxType,
           patch.accountId !== undefined ? patch.accountId : cur.account_id,
           patch.projectId !== undefined ? patch.projectId : cur.project_id,
           `Updated manually by ${actorLabel}`,
+          nextConfidence,
+          nextReview,
+          nextReason,
           txId,
         ],
       );
@@ -2431,9 +2486,16 @@ export class ChartroomStore {
       if (patch.txType) tx.txType = patch.txType;
       if (patch.accountId !== undefined) tx.accountId = patch.accountId;
       if (patch.projectId !== undefined) tx.projectId = patch.projectId;
+      const normalized = normalizeTaxFlagForType(tx.txType, patch.taxFlag, patch.isTaxDeductible, tx.amountCents);
       tx.category = patch.category;
-      tx.taxFlag = tx.txType === 'Transfer' || tx.txType === 'Income' ? 'None' : patch.taxFlag;
-      tx.isTaxDeductible = tx.txType === 'Transfer' || tx.txType === 'Income' ? false : patch.isTaxDeductible;
+      tx.taxFlag = normalized.taxFlag;
+      tx.isTaxDeductible = normalized.isTaxDeductible;
+      tx.confidenceLevel = patch.confidenceLevel ?? 'high';
+      tx.reviewStatus = patch.reviewStatus ?? 'verified';
+      tx.confidenceReason =
+        patch.confidenceReason !== undefined
+          ? patch.confidenceReason
+          : `Verified manually by ${actorLabel}`;
       tx.matchReason = `Updated manually by ${actorLabel}`;
     });
   }

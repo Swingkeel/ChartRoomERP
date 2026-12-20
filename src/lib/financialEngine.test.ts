@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { computeFinancialStatements, formatCurrency } from './financialEngine.ts';
+import { buildCpaWorkbook } from './cpaExport.ts';
 import type { Bill, FinancialAccount, Invoice, Transaction } from '../shared/types.ts';
 
 test('computeFinancialStatements aggregates P&L, excludes linked transfers, and computes 50% meals tax deduction', () => {
@@ -205,3 +206,172 @@ test('computeFinancialStatements aggregates P&L, excludes linked transfers, and 
   assert.equal(statements.taxSummary.mealsDeductibleCents, 5000);
   assert.equal(formatCurrency(1870000), '$18,700.00');
 });
+
+test('excludes owner contributions, loans, and tax refunds from taxable revenue, offsets vendor refunds, and builds 4-sheet CPA workbook', () => {
+  const accounts: FinancialAccount[] = [
+    {
+      id: 'acc-1',
+      name: 'US Bank Checking',
+      accountType: 'Checking',
+      institution: 'US Bank',
+      last4: '4821',
+      balanceCents: 6000000,
+      updatedAt: '2025-12-01T00:00:00Z',
+    },
+  ];
+
+  const transactions: Transaction[] = [
+    {
+      id: 'tx-rev',
+      accountId: 'acc-1',
+      txDate: '2025-07-01',
+      rawDescription: 'CLIENT PAYMENT ACME',
+      vendorName: 'Acme Corp',
+      amountCents: 1000000, // $10,000 taxable revenue
+      txType: 'Income',
+      category: 'Client Payment',
+      isTaxDeductible: false,
+      taxFlag: 'None',
+      isRecurring: false,
+      matchReason: 'Deposit',
+      confidenceLevel: 'low',
+      reviewStatus: 'needs_review',
+      confidenceReason: 'Confirm client revenue vs owner funding',
+      status: 'Approved',
+      createdAt: '2025-07-01T00:00:00Z',
+    },
+    {
+      id: 'tx-owner',
+      accountId: 'acc-1',
+      txDate: '2025-07-02',
+      rawDescription: 'OWNER CONTRIBUTION',
+      vendorName: 'Owner Funding',
+      amountCents: 2500000, // $25,000 non-taxable equity
+      txType: 'Equity',
+      category: 'Owner Contribution / Capital Funding',
+      isTaxDeductible: false,
+      taxFlag: 'Non-Taxable Inflow',
+      isRecurring: false,
+      matchReason: 'Owner equity',
+      confidenceLevel: 'high',
+      reviewStatus: 'verified',
+      status: 'Approved',
+      createdAt: '2025-07-02T00:00:00Z',
+    },
+    {
+      id: 'tx-loan',
+      accountId: 'acc-1',
+      txDate: '2025-07-03',
+      rawDescription: 'SBA LOAN PROCEEDS',
+      vendorName: 'SBA Loan',
+      amountCents: 1500000, // $15,000 liability
+      txType: 'Liability',
+      category: 'Bank / SBA Loan Proceeds',
+      isTaxDeductible: false,
+      taxFlag: 'Non-Taxable Inflow',
+      isRecurring: false,
+      matchReason: 'Loan proceeds',
+      confidenceLevel: 'high',
+      reviewStatus: 'verified',
+      status: 'Approved',
+      createdAt: '2025-07-03T00:00:00Z',
+    },
+    {
+      id: 'tx-exp',
+      accountId: 'acc-1',
+      txDate: '2025-07-04',
+      rawDescription: 'AWS CLOUD',
+      vendorName: 'AWS',
+      amountCents: -100000, // $1,000 deductible expense
+      txType: 'Expense',
+      category: 'Website, Domains & Cloud Hosting',
+      isTaxDeductible: true,
+      taxFlag: 'Website & Cloud Hosting',
+      isRecurring: true,
+      matchReason: 'Heuristic',
+      confidenceLevel: 'medium',
+      reviewStatus: 'ok',
+      status: 'Approved',
+      createdAt: '2025-07-04T00:00:00Z',
+    },
+    {
+      id: 'tx-refund',
+      accountId: 'acc-1',
+      txDate: '2025-07-05',
+      rawDescription: 'AWS REFUND CREDIT',
+      vendorName: 'AWS Refund',
+      amountCents: 20000, // $200 offsets operating expense
+      txType: 'Refund',
+      category: 'Vendor Refund / Rebate',
+      isTaxDeductible: false,
+      taxFlag: 'None',
+      isRecurring: false,
+      matchReason: 'Vendor refund',
+      confidenceLevel: 'high',
+      reviewStatus: 'verified',
+      status: 'Approved',
+      createdAt: '2025-07-05T00:00:00Z',
+    },
+    {
+      id: 'tx-tax',
+      accountId: 'acc-1',
+      txDate: '2025-07-06',
+      rawDescription: 'IRS ESTIMATED TAX',
+      vendorName: 'IRS',
+      amountCents: -300000, // $3,000 non-deductible tax
+      txType: 'Expense',
+      category: 'Federal / State Income Tax Payment',
+      isTaxDeductible: false,
+      taxFlag: 'Non-Deductible Tax Payment',
+      isRecurring: false,
+      matchReason: 'Tax payment',
+      confidenceLevel: 'high',
+      reviewStatus: 'verified',
+      status: 'Approved',
+      createdAt: '2025-07-06T00:00:00Z',
+    },
+    {
+      id: 'tx-draw',
+      accountId: 'acc-1',
+      txDate: '2025-07-07',
+      rawDescription: 'OWNER DRAW',
+      vendorName: 'Owner Draw',
+      amountCents: -500000, // $5,000 equity draw
+      txType: 'Equity',
+      category: 'Owner Draw / Distribution',
+      isTaxDeductible: false,
+      taxFlag: 'None',
+      isRecurring: false,
+      matchReason: 'Owner draw',
+      confidenceLevel: 'high',
+      reviewStatus: 'verified',
+      status: 'Approved',
+      createdAt: '2025-07-07T00:00:00Z',
+    },
+  ];
+
+  const statements = computeFinancialStatements(accounts, transactions, [], []);
+  // Only Acme payment ($10,000) is taxable revenue!
+  assert.equal(statements.pnl.revenueCents, 1000000);
+  assert.equal(statements.pnl.nonTaxableInflowsCents, 4000000);
+  assert.equal(statements.pnl.nonTaxableInflowsCount, 2);
+  assert.equal(statements.pnl.refundOffsetsCents, 20000);
+  assert.equal(statements.pnl.nonDeductibleTaxesCents, 300000);
+  assert.equal(statements.pnl.netIncomeCents, 620000); // $10,000 - ($1,000 - $200) - $3,000 tax paid
+  assert.equal(statements.balanceSheet.loansPayableCents, 1500000);
+  assert.equal(statements.balanceSheet.ownerContributionsCents, 2500000);
+  assert.equal(statements.balanceSheet.ownerDrawsCents, 500000);
+  assert.equal(statements.cashFlow.financingCashFlowCents, 3500000); // $25k + $15k - $5k
+  assert.equal(statements.taxSummary.needsReviewCount, 1);
+  assert.equal(statements.taxSummary.verifyCount, 1);
+  assert.equal(statements.taxSummary.totalDeductibleCents, 100000);
+
+  const wb = buildCpaWorkbook(accounts, transactions, statements, 'Test Marine Co');
+  assert.deepEqual(wb.SheetNames, [
+    'P&L Summary',
+    'Tax Deductions',
+    'Non-Taxable & Owner Funds',
+    'Full Ledger',
+  ]);
+});
+

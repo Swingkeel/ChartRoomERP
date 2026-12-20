@@ -2,7 +2,14 @@ import React, { useMemo, useState } from 'react';
 import { X } from 'lucide-react';
 import { api } from '../lib/api.ts';
 import { previewRuleMatchCount } from '../lib/bankEngine.ts';
-import { CORPORATE_CATEGORIES, getCategoryDef, TAX_FLAGS } from '../lib/taxCategories.ts';
+import {
+  canTypeBeTaxDeductible,
+  CORPORATE_CATEGORIES,
+  getCategoryDef,
+  normalizeTaxFlagForType,
+  TAX_FLAGS,
+  TRANSACTION_TYPES,
+} from '../lib/taxCategories.ts';
 import type {
   CategorizationRule,
   FinancialAccount,
@@ -169,14 +176,15 @@ export const RuleBuilderModal: React.FC<RuleBuilderModalProps> = ({
     setSaving(true);
     setError(null);
     try {
+      const normalized = normalizeTaxFlagForType(txType, taxFlag, isTaxDeductible);
       const payload = {
         vendorPattern: trimmedPattern,
         matchMode,
         normalizedVendor: normalizedVendor.trim() || trimmedPattern,
         category,
         txType,
-        isTaxDeductible: txType === 'Transfer' || txType === 'Income' ? false : isTaxDeductible,
-        taxFlag: txType === 'Transfer' || txType === 'Income' ? ('None' as TaxFlag) : taxFlag,
+        isTaxDeductible: normalized.isTaxDeductible,
+        taxFlag: normalized.taxFlag,
         accountId: accountId || null,
         direction,
         minAmountCents,
@@ -311,18 +319,23 @@ export const RuleBuilderModal: React.FC<RuleBuilderModalProps> = ({
                 value={txType}
                 onChange={(e) => {
                   const next = e.target.value as TransactionType;
+                  const normalized = normalizeTaxFlagForType(
+                    next,
+                    taxFlag,
+                    isTaxDeductible,
+                    direction === 'inflow' ? 1 : direction === 'outflow' ? -1 : undefined,
+                  );
                   setTxType(next);
-                  if (next === 'Transfer' || next === 'Income') {
-                    setTaxFlag('None');
-                    setIsTaxDeductible(false);
-                  }
+                  setTaxFlag(normalized.taxFlag);
+                  setIsTaxDeductible(normalized.isTaxDeductible);
                 }}
                 className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg"
               >
-                <option value="Expense">Expense</option>
-                <option value="Asset">Asset / Equipment</option>
-                <option value="Income">Income</option>
-                <option value="Transfer">Transfer (Excluded)</option>
+                {TRANSACTION_TYPES.map((t) => (
+                  <option key={t} value={t}>
+                    {t === 'Asset' ? 'Asset / Equipment' : t === 'Transfer' ? 'Transfer (Excluded)' : t}
+                  </option>
+                ))}
               </select>
             </div>
             <div className="sm:col-span-2">
@@ -332,11 +345,12 @@ export const RuleBuilderModal: React.FC<RuleBuilderModalProps> = ({
               <select
                 id="rule-tax-flag"
                 value={taxFlag}
-                disabled={txType === 'Transfer' || txType === 'Income'}
+                disabled={!canTypeBeTaxDeductible(txType)}
                 onChange={(e) => {
                   const next = e.target.value as TaxFlag;
-                  setTaxFlag(next);
-                  setIsTaxDeductible(next !== 'None');
+                  const normalized = normalizeTaxFlagForType(txType, next, next !== 'None');
+                  setTaxFlag(normalized.taxFlag);
+                  setIsTaxDeductible(normalized.isTaxDeductible);
                 }}
                 className="w-full px-3 py-2 text-sm bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg disabled:opacity-50"
               >

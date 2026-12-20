@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowLeftRight,
   Building2,
+  Check,
   CreditCard,
   Download,
   Edit3,
@@ -17,11 +18,21 @@ import {
 } from 'lucide-react';
 import { api } from '../lib/api.ts';
 import { effectiveDeductibleCents, previewRuleMatchCount } from '../lib/bankEngine.ts';
+import { downloadCpaWorkbook } from '../lib/cpaExport.ts';
 import { computeFinancialStatements, formatCurrency } from '../lib/financialEngine.ts';
-import { CORPORATE_CATEGORIES, getCategoryDef, TAX_FLAGS, TAX_FLAG_DESCRIPTIONS } from '../lib/taxCategories.ts';
+import {
+  canTypeBeTaxDeductible,
+  CORPORATE_CATEGORIES,
+  getCategoryDef,
+  normalizeTaxFlagForType,
+  TAX_FLAGS,
+  TAX_FLAG_DESCRIPTIONS,
+  TRANSACTION_TYPES,
+} from '../lib/taxCategories.ts';
 import type {
   CategorizationRule,
   FinancialAccount,
+  ReviewStatus,
   TaxFlag,
   Transaction,
   TransactionType,
@@ -47,6 +58,7 @@ export const FinancialsView: React.FC<FinancialsViewProps> = ({
   const [accountFilter, setAccountFilter] = useState<string>('All');
   const [typeFilter, setTypeFilter] = useState<'All' | TransactionType>('All');
   const [flagFilter, setFlagFilter] = useState<'All' | TaxFlag>('All');
+  const [reviewFilter, setReviewFilter] = useState<'All' | ReviewStatus>('All');
   const [batchFilter, setBatchFilter] = useState<string>('All');
   const [searchQuery, setSearchQuery] = useState('');
 
@@ -122,6 +134,7 @@ export const FinancialsView: React.FC<FinancialsViewProps> = ({
       }
       if (typeFilter !== 'All' && tx.txType !== typeFilter) return false;
       if (flagFilter !== 'All' && tx.taxFlag !== flagFilter) return false;
+      if (reviewFilter !== 'All' && tx.reviewStatus !== reviewFilter) return false;
       if (batchFilter !== 'All' && tx.importId !== batchFilter) return false;
       if (
         q &&
@@ -133,7 +146,7 @@ export const FinancialsView: React.FC<FinancialsViewProps> = ({
       }
       return true;
     });
-  }, [workspace.transactions, accountFilter, typeFilter, flagFilter, batchFilter, searchQuery]);
+  }, [workspace.transactions, accountFilter, typeFilter, flagFilter, reviewFilter, batchFilter, searchQuery]);
 
   const handleExportCpaCsv = () => {
     const header = [
@@ -176,30 +189,87 @@ export const FinancialsView: React.FC<FinancialsViewProps> = ({
     URL.revokeObjectURL(url);
   };
 
+  const handleExportCpaWorkbook = () => {
+    downloadCpaWorkbook(
+      workspace.accounts,
+      workspace.transactions,
+      statements,
+      workspace.workspaceSettings.companyName,
+    );
+  };
+
   const handleInlineCategoryChange = async (tx: Transaction, nextCategory: string) => {
     setError(null);
     const def = getCategoryDef(nextCategory);
     const nextType: TransactionType =
       def?.defaultTxType ?? (tx.amountCents > 0 ? 'Income' : 'Expense');
-    const nextFlag: TaxFlag =
-      nextType === 'Transfer' || nextType === 'Income'
-        ? 'None'
-        : def?.defaultTaxFlag ?? tx.taxFlag;
+    const normalized = normalizeTaxFlagForType(
+      nextType,
+      def?.defaultTaxFlag ?? tx.taxFlag,
+      def?.isTaxDeductible ?? tx.isTaxDeductible,
+      tx.amountCents,
+    );
     await api.updateTransaction(tx.id, {
       category: nextCategory,
       txType: nextType,
-      taxFlag: nextFlag,
-      isTaxDeductible: nextType !== 'Transfer' && nextType !== 'Income' && nextFlag !== 'None',
+      taxFlag: normalized.taxFlag,
+      isTaxDeductible: normalized.isTaxDeductible,
+      confidenceLevel: 'high',
+      reviewStatus: 'verified',
+      confidenceReason: 'Manually confirmed in ledger',
+    });
+    await onRefresh();
+  };
+
+  const handleInlineTypeChange = async (tx: Transaction, nextType: TransactionType) => {
+    setError(null);
+    const normalized = normalizeTaxFlagForType(
+      nextType,
+      tx.taxFlag,
+      tx.isTaxDeductible,
+      tx.amountCents,
+    );
+    await api.updateTransaction(tx.id, {
+      category: tx.category,
+      txType: nextType,
+      taxFlag: normalized.taxFlag,
+      isTaxDeductible: normalized.isTaxDeductible,
+      confidenceLevel: 'high',
+      reviewStatus: 'verified',
+      confidenceReason: 'Transaction type manually reviewed',
     });
     await onRefresh();
   };
 
   const handleQuickTaxFlagChange = async (tx: Transaction, nextFlag: TaxFlag) => {
     setError(null);
+    const normalized = normalizeTaxFlagForType(
+      tx.txType,
+      nextFlag,
+      nextFlag !== 'None',
+      tx.amountCents,
+    );
     await api.updateTransaction(tx.id, {
       category: tx.category,
-      taxFlag: nextFlag,
-      isTaxDeductible: nextFlag !== 'None' && tx.txType !== 'Transfer' && tx.txType !== 'Income',
+      txType: tx.txType,
+      taxFlag: normalized.taxFlag,
+      isTaxDeductible: normalized.isTaxDeductible,
+      confidenceLevel: 'high',
+      reviewStatus: 'verified',
+    });
+    await onRefresh();
+  };
+
+  const handleVerifyTransaction = async (tx: Transaction) => {
+    setError(null);
+    await api.updateTransaction(tx.id, {
+      category: tx.category,
+      txType: tx.txType,
+      taxFlag: tx.taxFlag,
+      isTaxDeductible: tx.isTaxDeductible,
+      confidenceLevel: 'high',
+      reviewStatus: 'verified',
+      confidenceReason: 'Verified by reviewer',
     });
     await onRefresh();
   };
@@ -330,6 +400,14 @@ export const FinancialsView: React.FC<FinancialsViewProps> = ({
           >
             <Download className="w-4 h-4" />
             Export CPA CSV
+          </button>
+          <button
+            type="button"
+            onClick={handleExportCpaWorkbook}
+            className="px-3.5 py-2 text-sm font-medium text-sky-700 dark:text-sky-300 bg-white dark:bg-slate-900 border border-sky-200 dark:border-sky-900 hover:bg-sky-50 dark:hover:bg-sky-950/40 rounded-lg flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+          >
+            <Download className="w-4 h-4" />
+            Export CPA Workbook (.xlsx)
           </button>
           <button
             type="button"
@@ -501,6 +579,11 @@ export const FinancialsView: React.FC<FinancialsViewProps> = ({
           }`}
         >
           Transaction Ledger ({workspace.transactions.length})
+          {statements.taxSummary.needsReviewCount > 0 && (
+            <span className="ml-1.5 px-1.5 py-0.5 text-[10px] font-medium rounded bg-amber-100 text-amber-800 dark:bg-amber-950/70 dark:text-amber-300">
+              {statements.taxSummary.needsReviewCount} review
+            </span>
+          )}
         </button>
         <button
           type="button"
@@ -517,14 +600,46 @@ export const FinancialsView: React.FC<FinancialsViewProps> = ({
 
       {activeTab === 'statements' && (
         <div className="space-y-4">
-          {statements.pnl.transfersExcludedCount > 0 && (
+          {statements.taxSummary.needsReviewCount > 0 && (
+            <div className="px-4 py-3 rounded-xl bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-amber-900 dark:text-amber-200">
+              <div className="flex items-center gap-2.5">
+                <AlertTriangle className="w-4 h-4 text-amber-700 dark:text-amber-400 shrink-0" />
+                <span>
+                  <strong>{statements.taxSummary.needsReviewCount}</strong> transaction
+                  {statements.taxSummary.needsReviewCount === 1 ? '' : 's'} need review (including ambiguous deposits that may be owner funding or loans rather than taxable income).
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setReviewFilter('needs_review');
+                  setActiveTab('ledger');
+                }}
+                className="px-3 py-1 font-medium bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-800 rounded-md cursor-pointer whitespace-nowrap shrink-0"
+              >
+                Review Queue ({statements.taxSummary.needsReviewCount})
+              </button>
+            </div>
+          )}
+
+          {(statements.pnl.transfersExcludedCount > 0 || statements.pnl.nonTaxableInflowsCount > 0) && (
             <div className="px-4 py-3 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800 flex items-center gap-2.5 text-xs text-slate-700 dark:text-slate-300">
               <ArrowLeftRight className="w-4 h-4 text-emerald-700 dark:text-emerald-400 shrink-0" />
               <span>
-                <strong>{statements.pnl.transfersExcludedCount}</strong> internal transfer / credit card payment{' '}
-                {statements.pnl.transfersExcludedCount === 1 ? 'entry' : 'entries'} (
-                <span className="font-mono tabular-nums">{formatCurrency(statements.pnl.transfersExcludedCents)}</span>{' '}
-                total movement) excluded from Profit &amp; Loss expenses so checking payoffs never double-count card charges.
+                {statements.pnl.transfersExcludedCount > 0 && (
+                  <>
+                    <strong>{statements.pnl.transfersExcludedCount}</strong> internal transfer{' '}
+                    {statements.pnl.transfersExcludedCount === 1 ? 'entry' : 'entries'} (
+                    <span className="font-mono tabular-nums">{formatCurrency(statements.pnl.transfersExcludedCents)}</span>) excluded from expenses.{' '}
+                  </>
+                )}
+                {statements.pnl.nonTaxableInflowsCount > 0 && (
+                  <>
+                    <strong>{statements.pnl.nonTaxableInflowsCount}</strong> non-taxable inflow{' '}
+                    {statements.pnl.nonTaxableInflowsCount === 1 ? 'entry' : 'entries'} (
+                    <span className="font-mono tabular-nums">{formatCurrency(statements.pnl.nonTaxableInflowsCents)}</span> owner funding/loans/tax refunds) excluded from revenue.
+                  </>
+                )}
               </span>
             </div>
           )}
@@ -587,6 +702,30 @@ export const FinancialsView: React.FC<FinancialsViewProps> = ({
                     -{formatCurrency(statements.pnl.facilitiesAndOverheadCents)}
                   </span>
                 </div>
+                {statements.pnl.loanInterestCents > 0 && (
+                  <div className="py-2 flex justify-between">
+                    <span className="text-slate-600 dark:text-slate-400">Business Loan Interest</span>
+                    <span className="font-mono tabular-nums">
+                      -{formatCurrency(statements.pnl.loanInterestCents)}
+                    </span>
+                  </div>
+                )}
+                {statements.pnl.refundOffsetsCents > 0 && (
+                  <div className="py-2 flex justify-between">
+                    <span className="text-slate-600 dark:text-slate-400">Vendor Refund Offsets</span>
+                    <span className="font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
+                      +{formatCurrency(statements.pnl.refundOffsetsCents)}
+                    </span>
+                  </div>
+                )}
+                {statements.pnl.nonDeductibleTaxesCents > 0 && (
+                  <div className="py-2 flex justify-between text-xs text-slate-500">
+                    <span>Tax Payments (Non-Deductible)</span>
+                    <span className="font-mono tabular-nums">
+                      -{formatCurrency(statements.pnl.nonDeductibleTaxesCents)}
+                    </span>
+                  </div>
+                )}
                 <div className="pt-3 flex justify-between text-base font-semibold">
                   <span className="text-slate-900 dark:text-slate-100">Net Income</span>
                   <span
@@ -607,7 +746,7 @@ export const FinancialsView: React.FC<FinancialsViewProps> = ({
               <div>
                 <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">Balance Sheet</h2>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Cash &amp; checking balances, receivables, and equipment minus card &amp; vendor liabilities.
+                  Cash &amp; checking balances, receivables, and equipment minus card, loan &amp; vendor liabilities.
                 </p>
               </div>
               <div className="divide-y divide-slate-100 dark:divide-slate-800 text-sm">
@@ -628,11 +767,35 @@ export const FinancialsView: React.FC<FinancialsViewProps> = ({
                   <span className="font-mono tabular-nums">{formatCurrency(statements.balanceSheet.totalAssetsCents)}</span>
                 </div>
                 <div className="py-2.5 flex justify-between">
-                  <span className="text-slate-600 dark:text-slate-400">Cards &amp; Open Bills</span>
+                  <span className="text-slate-600 dark:text-slate-400">Cards, Loans &amp; Open Bills</span>
                   <span className="font-mono tabular-nums text-amber-700 dark:text-amber-400">
                     {formatCurrency(statements.balanceSheet.totalLiabilitiesCents)}
                   </span>
                 </div>
+                {statements.balanceSheet.loansPayableCents > 0 && (
+                  <div className="py-1.5 pl-3 flex justify-between text-xs text-slate-500">
+                    <span>Loans Payable (Owner / Bank / SBA)</span>
+                    <span className="font-mono tabular-nums">
+                      {formatCurrency(statements.balanceSheet.loansPayableCents)}
+                    </span>
+                  </div>
+                )}
+                {statements.balanceSheet.ownerContributionsCents > 0 && (
+                  <div className="py-1.5 pl-3 flex justify-between text-xs text-slate-500">
+                    <span>Owner Contributions (Non-Taxable)</span>
+                    <span className="font-mono tabular-nums">
+                      {formatCurrency(statements.balanceSheet.ownerContributionsCents)}
+                    </span>
+                  </div>
+                )}
+                {statements.balanceSheet.ownerDrawsCents > 0 && (
+                  <div className="py-1.5 pl-3 flex justify-between text-xs text-slate-500">
+                    <span>Owner Draws / Distributions</span>
+                    <span className="font-mono tabular-nums">
+                      -{formatCurrency(statements.balanceSheet.ownerDrawsCents)}
+                    </span>
+                  </div>
+                )}
                 <div className="pt-3 flex justify-between text-base font-semibold">
                   <span className="text-slate-900 dark:text-slate-100">Owner&apos;s Equity</span>
                   <span className="font-mono tabular-nums text-sky-700 dark:text-sky-400">
@@ -647,7 +810,7 @@ export const FinancialsView: React.FC<FinancialsViewProps> = ({
               <div>
                 <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">Cash Flow &amp; Runway</h2>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Actual operating inflows vs. expenses &amp; CapEx (internal transfers excluded).
+                  Operating inflows vs. expenses &amp; CapEx plus owner/loan financing.
                 </p>
               </div>
               <div className="divide-y divide-slate-100 dark:divide-slate-800 text-sm">
@@ -669,6 +832,14 @@ export const FinancialsView: React.FC<FinancialsViewProps> = ({
                     -{formatCurrency(statements.cashFlow.equipmentPurchasesCents)}
                   </span>
                 </div>
+                {statements.cashFlow.financingCashFlowCents !== 0 && (
+                  <div className="py-2.5 flex justify-between">
+                    <span className="text-slate-600 dark:text-slate-400">Financing (Equity &amp; Loans)</span>
+                    <span className="font-mono tabular-nums">
+                      {formatCurrency(statements.cashFlow.financingCashFlowCents)}
+                    </span>
+                  </div>
+                )}
                 <div className="py-2.5 flex justify-between font-medium">
                   <span className="text-slate-800 dark:text-slate-200">Net Cash Flow</span>
                   <span className="font-mono tabular-nums">{formatCurrency(statements.cashFlow.netCashFlowCents)}</span>
@@ -735,6 +906,33 @@ export const FinancialsView: React.FC<FinancialsViewProps> = ({
               <p className="text-xs text-slate-500">Business Meals (50% Deductible)</p>
               <p className="text-xl font-mono tabular-nums font-semibold mt-1.5">
                 {formatCurrency(statements.taxSummary.mealsDeductibleCents)}
+              </p>
+            </div>
+          </div>
+
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 grid grid-cols-1 sm:grid-cols-4 gap-4 text-xs">
+            <div>
+              <p className="text-slate-500">Owner Contributions (Non-Taxable)</p>
+              <p className="font-mono tabular-nums font-semibold text-emerald-700 dark:text-emerald-400 mt-0.5">
+                {formatCurrency(statements.taxSummary.nonTaxableEquityCents)}
+              </p>
+            </div>
+            <div>
+              <p className="text-slate-500">Loan Proceeds (Liability)</p>
+              <p className="font-mono tabular-nums font-semibold text-slate-900 dark:text-slate-100 mt-0.5">
+                {formatCurrency(statements.taxSummary.nonTaxableLoansCents)}
+              </p>
+            </div>
+            <div>
+              <p className="text-slate-500">Non-Deductible Taxes &amp; Draws</p>
+              <p className="font-mono tabular-nums font-semibold text-slate-900 dark:text-slate-100 mt-0.5">
+                {formatCurrency(statements.taxSummary.nonDeductibleTaxesCents + statements.taxSummary.ownerDrawsCents)}
+              </p>
+            </div>
+            <div>
+              <p className="text-slate-500">Vendor Refund Offsets</p>
+              <p className="font-mono tabular-nums font-semibold text-slate-900 dark:text-slate-100 mt-0.5">
+                {formatCurrency(statements.taxSummary.refundOffsetsCents)}
               </p>
             </div>
           </div>
@@ -815,10 +1013,25 @@ export const FinancialsView: React.FC<FinancialsViewProps> = ({
                 className="px-2.5 py-1.5 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg"
               >
                 <option value="All">All Types</option>
-                <option value="Expense">Expense</option>
-                <option value="Income">Income</option>
-                <option value="Asset">Asset</option>
-                <option value="Transfer">Transfer</option>
+                {TRANSACTION_TYPES.map((t) => (
+                  <option key={t} value={t}>
+                    {t}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                aria-label="Filter by review status"
+                value={reviewFilter}
+                onChange={(e) => setReviewFilter(e.target.value as 'All' | ReviewStatus)}
+                className="px-2.5 py-1.5 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg"
+              >
+                <option value="All">All Review Statuses</option>
+                <option value="needs_review">
+                  Needs Review ({statements.taxSummary.needsReviewCount})
+                </option>
+                <option value="ok">Verify ({statements.taxSummary.verifyCount})</option>
+                <option value="verified">Verified</option>
               </select>
 
               <select
@@ -908,7 +1121,7 @@ export const FinancialsView: React.FC<FinancialsViewProps> = ({
               <table className="w-full text-left border-collapse text-xs">
                 <thead>
                   <tr className="border-b border-slate-200 dark:border-slate-800 text-slate-500 font-medium">
-                    <th className="py-2.5 pl-3.5 pr-1.5 w-7">
+                    <th className="py-2.5 pl-3 pr-1 w-7">
                       <input
                         type="checkbox"
                         checked={allVisibleSelected}
@@ -922,19 +1135,20 @@ export const FinancialsView: React.FC<FinancialsViewProps> = ({
                         aria-label="Select all visible transactions"
                       />
                     </th>
-                    <th className="py-2.5 px-2 whitespace-nowrap">Date</th>
-                    <th className="py-2.5 px-2">Account</th>
-                    <th className="py-2.5 px-2">Vendor &amp; Description</th>
-                    <th className="py-2.5 px-2">Category</th>
-                    <th className="py-2.5 px-2">Tax Flag</th>
-                    <th className="py-2.5 px-2 text-right whitespace-nowrap">Amount</th>
-                    <th className="py-2.5 pl-2 pr-3.5 text-right whitespace-nowrap">Actions</th>
+                    <th className="py-2.5 px-1.5 whitespace-nowrap">Date</th>
+                    <th className="py-2.5 px-1.5">Account</th>
+                    <th className="py-2.5 px-1.5">Vendor &amp; Description</th>
+                    <th className="py-2.5 px-1.5">Type</th>
+                    <th className="py-2.5 px-1.5">Category</th>
+                    <th className="py-2.5 px-1.5">Tax Flag</th>
+                    <th className="py-2.5 px-1.5 text-right whitespace-nowrap">Amount</th>
+                    <th className="py-2.5 pl-1.5 pr-3 text-right whitespace-nowrap">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                   {filteredTransactions.length === 0 ? (
                     <tr>
-                      <td colSpan={8} className="py-8 px-4 text-center text-slate-500">
+                      <td colSpan={9} className="py-8 px-4 text-center text-slate-500">
                         No transactions match your current filter.
                       </td>
                     </tr>
@@ -946,7 +1160,7 @@ export const FinancialsView: React.FC<FinancialsViewProps> = ({
 
                       return (
                         <tr key={tx.id} className={tx.txType === 'Transfer' ? 'bg-slate-50/50 dark:bg-slate-950/30' : ''}>
-                          <td className="py-3 pl-3.5 pr-1.5">
+                          <td className="py-3 pl-3 pr-1">
                             <input
                               type="checkbox"
                               checked={selectedTxIds.includes(tx.id)}
@@ -960,8 +1174,8 @@ export const FinancialsView: React.FC<FinancialsViewProps> = ({
                               aria-label={`Select transaction ${tx.vendorName}`}
                             />
                           </td>
-                          <td className="py-3 px-2 font-mono tabular-nums whitespace-nowrap">{tx.txDate}</td>
-                          <td className="py-3 px-2 max-w-[140px] truncate text-slate-700 dark:text-slate-300" title={acc ? `${acc.name}${acc.last4 ? ` ····${acc.last4}` : ''}` : 'Unassigned'}>
+                          <td className="py-3 px-1.5 font-mono tabular-nums whitespace-nowrap">{tx.txDate}</td>
+                          <td className="py-3 px-1.5 max-w-[108px] truncate text-slate-700 dark:text-slate-300" title={acc ? `${acc.name}${acc.last4 ? ` ····${acc.last4}` : ''}` : 'Unassigned'}>
                             {acc ? (
                               <span>
                                 {acc.name}
@@ -971,26 +1185,64 @@ export const FinancialsView: React.FC<FinancialsViewProps> = ({
                               <span className="text-slate-400">Unassigned</span>
                             )}
                           </td>
-                          <td className="py-3 px-2 max-w-[205px]">
+                          <td className="py-3 px-1.5 max-w-[185px]">
                             <p className="font-medium text-slate-900 dark:text-slate-100 truncate">{tx.vendorName}</p>
                             <p className="text-slate-500 truncate">{tx.rawDescription}</p>
-                            {tx.txType === 'Transfer' && (
+                            {tx.txType === 'Transfer' ? (
                               <p className="text-emerald-700 dark:text-emerald-400 flex items-center gap-1 mt-0.5 truncate">
                                 <ArrowLeftRight className="w-3 h-3 shrink-0" />
                                 <span className="truncate">
                                   {partner && partnerAcc
-                                    ? `Linked with ${partnerAcc.name} (${partner.txDate})`
-                                    : 'Transfer · excluded from expenses'}
+                                    ? `Linked with ${partnerAcc.name}`
+                                    : 'Transfer · excluded'}
                                 </span>
                               </p>
+                            ) : (
+                              <div className="mt-0.5 flex items-center gap-1 min-w-0">
+                                <span
+                                  title={tx.confidenceReason || tx.matchReason}
+                                  className={`px-1.5 py-0.5 rounded text-[10px] font-medium shrink-0 ${
+                                    tx.reviewStatus === 'needs_review'
+                                      ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/70 dark:text-amber-300'
+                                      : tx.reviewStatus === 'verified'
+                                        ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/70 dark:text-emerald-300'
+                                        : 'bg-sky-100 text-sky-800 dark:bg-sky-950/70 dark:text-sky-300'
+                                  }`}
+                                >
+                                  {tx.reviewStatus === 'needs_review'
+                                    ? 'Needs Review'
+                                    : tx.reviewStatus === 'verified'
+                                      ? 'Verified'
+                                      : 'Verify'}
+                                </span>
+                                {tx.confidenceReason && (
+                                  <span className="text-[11px] text-slate-500 truncate" title={tx.confidenceReason}>
+                                    {tx.confidenceReason}
+                                  </span>
+                                )}
+                              </div>
                             )}
                           </td>
-                          <td className="py-3 px-2">
+                          <td className="py-3 px-1.5">
+                            <select
+                              value={tx.txType}
+                              onChange={(e) => handleInlineTypeChange(tx, e.target.value as TransactionType)}
+                              aria-label={`Type for ${tx.vendorName}`}
+                              className="w-[82px] px-1.5 py-1 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
+                            >
+                              {TRANSACTION_TYPES.map((t) => (
+                                <option key={t} value={t}>
+                                  {t}
+                                </option>
+                              ))}
+                            </select>
+                          </td>
+                          <td className="py-3 px-1.5">
                             <select
                               value={categoryOptions.includes(tx.category) ? tx.category : 'General Operating'}
                               onChange={(e) => handleInlineCategoryChange(tx, e.target.value)}
                               aria-label={`Category for ${tx.vendorName}`}
-                              className="w-[158px] px-2 py-1 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
+                              className="w-[140px] px-1.5 py-1 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
                             >
                               {categoryOptions.map((c) => (
                                 <option key={c} value={c}>
@@ -999,17 +1251,23 @@ export const FinancialsView: React.FC<FinancialsViewProps> = ({
                               ))}
                             </select>
                           </td>
-                          <td className="py-3 px-2">
-                            {tx.txType === 'Income' || tx.txType === 'Transfer' ? (
-                              <span className="text-slate-500 whitespace-nowrap">
-                                {tx.txType === 'Transfer' ? 'N/A (Transfer)' : 'N/A (Income)'}
+                          <td className="py-3 px-1.5">
+                            {!canTypeBeTaxDeductible(tx.txType) ? (
+                              <span className="text-slate-500 whitespace-nowrap text-[11px]">
+                                {tx.taxFlag === 'Non-Taxable Inflow'
+                                  ? 'Non-Taxable Inflow'
+                                  : tx.txType === 'Transfer'
+                                    ? 'Transfer (Excl.)'
+                                    : tx.txType === 'Refund'
+                                      ? 'Expense Offset'
+                                      : tx.txType}
                               </span>
                             ) : (
                               <select
                                 value={tx.taxFlag}
                                 onChange={(e) => handleQuickTaxFlagChange(tx, e.target.value as TaxFlag)}
                                 aria-label={`Tax classification for ${tx.vendorName}`}
-                                className="w-[144px] px-2 py-1 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
+                                className="w-[126px] px-1.5 py-1 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-md"
                               >
                                 {TAX_FLAGS.map((tf) => (
                                   <option key={tf} value={tf}>
@@ -1020,7 +1278,7 @@ export const FinancialsView: React.FC<FinancialsViewProps> = ({
                             )}
                           </td>
                           <td
-                            className={`py-3 px-2 text-right font-mono tabular-nums font-medium whitespace-nowrap ${
+                            className={`py-3 px-1.5 text-right font-mono tabular-nums font-medium whitespace-nowrap ${
                               tx.txType === 'Transfer'
                                 ? 'text-slate-500'
                                 : tx.amountCents >= 0
@@ -1030,8 +1288,19 @@ export const FinancialsView: React.FC<FinancialsViewProps> = ({
                           >
                             {formatCurrency(tx.amountCents)}
                           </td>
-                          <td className="py-3 pl-2 pr-3.5 text-right whitespace-nowrap">
+                          <td className="py-3 pl-1.5 pr-3 text-right whitespace-nowrap">
                             <div className="inline-flex items-center gap-1">
+                              {tx.reviewStatus !== 'verified' && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleVerifyTransaction(tx)}
+                                  aria-label={`Verify ${tx.vendorName}`}
+                                  title="Mark transaction as verified"
+                                  className="p-1 text-emerald-700 hover:bg-emerald-50 dark:text-emerald-400 dark:hover:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900 rounded-md cursor-pointer"
+                                >
+                                  <Check className="w-3.5 h-3.5" />
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 onClick={() => {
@@ -1051,7 +1320,7 @@ export const FinancialsView: React.FC<FinancialsViewProps> = ({
                                 }}
                                 aria-label={`Create rule from ${tx.vendorName}`}
                                 title="Create rule from this transaction"
-                                className="p-1.5 text-slate-500 hover:text-sky-700 border border-slate-200 dark:border-slate-800 rounded-md cursor-pointer"
+                                className="p-1 text-slate-500 hover:text-sky-700 border border-slate-200 dark:border-slate-800 rounded-md cursor-pointer"
                               >
                                 <SlidersHorizontal className="w-3.5 h-3.5" />
                               </button>
@@ -1069,7 +1338,7 @@ export const FinancialsView: React.FC<FinancialsViewProps> = ({
                                   type="button"
                                   onClick={() => setConfirmDeleteTxId(tx.id)}
                                   aria-label={`Delete transaction ${tx.vendorName}`}
-                                  className="p-1.5 text-slate-400 hover:text-red-600 border border-slate-200 dark:border-slate-800 rounded-md cursor-pointer"
+                                  className="p-1 text-slate-400 hover:text-red-600 border border-slate-200 dark:border-slate-800 rounded-md cursor-pointer"
                                 >
                                   <Trash2 className="w-3.5 h-3.5" />
                                 </button>

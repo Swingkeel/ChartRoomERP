@@ -218,3 +218,59 @@ test('previewBankTransactions evaluates multi-condition rules (account, amount r
   assert.equal(preview[1].txType, 'Asset');
   assert.equal(preview[1].taxFlag, 'Equipment / Section 179');
 });
+
+test('classifies owner funding, loans, vendor refunds, tax payments, and flags ambiguous deposits for review', () => {
+  const rows = parseBankCsv(
+    [
+      'Date,Description,Amount',
+      '2025-06-01,"OWNER CONTRIBUTION CAPITAL FUNDING",20000.00',
+      '2025-06-02,"SHAREHOLDER LOAN PROCEEDS",10000.00',
+      '2025-06-03,"SBA LOAN ADVANCE PROCEEDS",15000.00',
+      '2025-06-04,"DIGIKEY REFUND ORDER 9981",145.00',
+      '2025-06-05,"IRS USATAXPYMT ESTIMATED TAX",-4200.00',
+      '2025-06-06,"OWNER DRAW PERSONAL DISTRIBUTION",-1500.00',
+      '2025-06-07,"IRS TREAS 310 TAX REFUND",820.00',
+      '2025-06-08,"LOAN INTEREST PAYMENT",-210.00',
+      '2025-06-09,"LOAN PRINCIPAL REPAYMENT",-800.00',
+      '2025-06-10,"MOBILE CHECK DEPOSIT #1042",5000.00',
+    ].join('\n'),
+  );
+
+  const preview = previewBankTransactions(rows, [], [], []);
+  // Owner contribution -> Equity, Non-Taxable Inflow, not Income
+  assert.equal(preview[0].txType, 'Equity');
+  assert.equal(preview[0].taxFlag, 'Non-Taxable Inflow');
+  assert.equal(preview[0].reviewStatus, 'needs_review');
+  // Shareholder loan -> Liability, Non-Taxable Inflow
+  assert.equal(preview[1].txType, 'Liability');
+  assert.equal(preview[1].taxFlag, 'Non-Taxable Inflow');
+  // SBA loan -> Liability, Non-Taxable Inflow
+  assert.equal(preview[2].txType, 'Liability');
+  assert.equal(preview[2].taxFlag, 'Non-Taxable Inflow');
+  // Vendor refund -> Refund offset
+  assert.equal(preview[3].txType, 'Refund');
+  assert.equal(preview[3].isTaxDeductible, false);
+  // Income tax payment -> Non-Deductible Tax Payment
+  assert.equal(preview[4].txType, 'Expense');
+  assert.equal(preview[4].taxFlag, 'Non-Deductible Tax Payment');
+  assert.equal(preview[4].isTaxDeductible, false);
+  // Owner draw -> Equity
+  assert.equal(preview[5].txType, 'Equity');
+  assert.equal(preview[5].isTaxDeductible, false);
+  // Tax refund -> Refund, Non-Taxable Inflow
+  assert.equal(preview[6].txType, 'Refund');
+  assert.equal(preview[6].taxFlag, 'Non-Taxable Inflow');
+  // Loan interest -> deductible Expense
+  assert.equal(preview[7].txType, 'Expense');
+  assert.equal(preview[7].taxFlag, 'Loan Interest');
+  assert.equal(preview[7].isTaxDeductible, true);
+  // Loan principal -> Liability, non-deductible
+  assert.equal(preview[8].txType, 'Liability');
+  assert.equal(preview[8].isTaxDeductible, false);
+  // Ambiguous deposit -> conservative default Income + low confidence needs_review alert
+  assert.equal(preview[9].txType, 'Income');
+  assert.equal(preview[9].confidenceLevel, 'low');
+  assert.equal(preview[9].reviewStatus, 'needs_review');
+  assert.match(preview[9].confidenceReason ?? '', /owner|loan/i);
+});
+

@@ -282,6 +282,9 @@ export const api = {
       projectId: string | null;
       dedupeHash: string;
       learnRule: boolean;
+      confidenceLevel?: import('../shared/types.ts').ConfidenceLevel;
+      reviewStatus?: import('../shared/types.ts').ReviewStatus;
+      confidenceReason?: string;
     }>;
   }) =>
     apiRequest<{ importedCount: number; rulesLearnedCount: number; transfersLinkedCount: number }>(
@@ -368,6 +371,9 @@ export const api = {
       txType?: Transaction['txType'];
       accountId?: string | null;
       projectId?: string | null;
+      confidenceLevel?: import('../shared/types.ts').ConfidenceLevel;
+      reviewStatus?: import('../shared/types.ts').ReviewStatus;
+      confidenceReason?: string;
     },
   ) =>
     apiRequest(`/api/v1/transactions/${txId}`, {

@@ -211,13 +211,103 @@ export const CORPORATE_CATEGORIES: CorporateCategoryDef[] = [
     taxLineHint: 'Inter-account cash transfer (excluded from P&L)',
   },
   {
-    category: 'Owner Draw / Non-Deductible',
-    defaultTaxFlag: 'None',
-    defaultTxType: 'Transfer',
+    category: 'Business Loan Interest',
+    defaultTaxFlag: 'Loan Interest',
+    defaultTxType: 'Expense',
+    isTaxDeductible: true,
+    deductibleRatio: 1,
+    taxLineHint: 'Interest portion of business loan / LOC (deductible; excludes principal)',
+  },
+  {
+    category: 'Federal / State Income Tax Payment',
+    defaultTaxFlag: 'Non-Deductible Tax Payment',
+    defaultTxType: 'Expense',
     isTaxDeductible: false,
     deductibleRatio: 0,
-    taxLineHint: 'Non-deductible equity draw or tax payment',
+    taxLineHint: 'IRS / state income or estimated tax payments (not deductible)',
   },
+  {
+    category: 'Sales Tax Remittance',
+    defaultTaxFlag: 'Non-Deductible Tax Payment',
+    defaultTxType: 'Expense',
+    isTaxDeductible: false,
+    deductibleRatio: 0,
+    taxLineHint: 'Collected sales tax remitted to state agency (pass-through liability)',
+  },
+  {
+    category: 'Owner Contribution / Capital Funding',
+    defaultTaxFlag: 'Non-Taxable Inflow',
+    defaultTxType: 'Equity',
+    isTaxDeductible: false,
+    deductibleRatio: 0,
+    taxLineHint: 'After-tax personal capital invested by owner (NOT taxable income)',
+  },
+  {
+    category: 'Owner Draw / Distribution',
+    defaultTaxFlag: 'None',
+    defaultTxType: 'Equity',
+    isTaxDeductible: false,
+    deductibleRatio: 0,
+    taxLineHint: 'Non-deductible owner draw or equity distribution',
+  },
+  {
+    category: 'Owner / Shareholder Loan Proceeds',
+    defaultTaxFlag: 'Non-Taxable Inflow',
+    defaultTxType: 'Liability',
+    isTaxDeductible: false,
+    deductibleRatio: 0,
+    taxLineHint: 'Loan from owner/shareholder owed back by company (NOT taxable income)',
+  },
+  {
+    category: 'Bank / SBA Loan Proceeds',
+    defaultTaxFlag: 'Non-Taxable Inflow',
+    defaultTxType: 'Liability',
+    isTaxDeductible: false,
+    deductibleRatio: 0,
+    taxLineHint: 'Loan or line-of-credit advance (liability, NOT taxable income)',
+  },
+  {
+    category: 'Loan Principal Repayment',
+    defaultTaxFlag: 'None',
+    defaultTxType: 'Liability',
+    isTaxDeductible: false,
+    deductibleRatio: 0,
+    taxLineHint: 'Principal repayment reduces liability (non-deductible; split interest separately)',
+  },
+  {
+    category: 'Vendor Refund / Rebate',
+    defaultTaxFlag: 'None',
+    defaultTxType: 'Refund',
+    isTaxDeductible: false,
+    deductibleRatio: 0,
+    taxLineHint: 'Offsets prior expenses rather than inflating taxable gross revenue',
+  },
+  {
+    category: 'Tax Refund (Non-Income)',
+    defaultTaxFlag: 'Non-Taxable Inflow',
+    defaultTxType: 'Refund',
+    isTaxDeductible: false,
+    deductibleRatio: 0,
+    taxLineHint: 'Federal/state tax overpayment refund (excluded from taxable revenue)',
+  },
+  {
+    category: 'Owner Draw / Non-Deductible',
+    defaultTaxFlag: 'None',
+    defaultTxType: 'Equity',
+    isTaxDeductible: false,
+    deductibleRatio: 0,
+    taxLineHint: 'Non-deductible equity draw or distribution',
+  },
+];
+
+export const TRANSACTION_TYPES: TransactionType[] = [
+  'Expense',
+  'Income',
+  'Asset',
+  'Transfer',
+  'Equity',
+  'Liability',
+  'Refund',
 ];
 
 export const TAX_FLAGS: TaxFlag[] = [
@@ -238,11 +328,14 @@ export const TAX_FLAGS: TaxFlag[] = [
   'Facilities & Rent',
   'Home Office',
   'Payroll & Benefits',
+  'Loan Interest',
+  'Non-Deductible Tax Payment',
+  'Non-Taxable Inflow',
   'Operating Expense',
 ];
 
 export const TAX_FLAG_DESCRIPTIONS: Record<TaxFlag, string> = {
-  None: 'Non-deductible / Income / Internal Transfer',
+  None: 'Non-deductible / Income / Internal Transfer / Principal',
   'Website & Cloud Hosting': '100% Deductible · Domains, hosting, CDN & cloud servers',
   'Software & SaaS': '100% Deductible · Business, CAD, and productivity software',
   'R&D Activity': '100% Deductible + IRC §41 Credit Candidate · Prototyping & engineering R&D',
@@ -259,6 +352,9 @@ export const TAX_FLAG_DESCRIPTIONS: Record<TaxFlag, string> = {
   'Facilities & Rent': '100% Deductible · Commercial lease, shop & storage',
   'Home Office': 'Deductible · Workshop/home office utilities & internet',
   'Payroll & Benefits': '100% Deductible · Wages, benefits & payroll taxes',
+  'Loan Interest': '100% Deductible · Business loan & LOC interest (excludes principal)',
+  'Non-Deductible Tax Payment': 'Non-Deductible · Income tax or pass-through sales tax remittance',
+  'Non-Taxable Inflow': 'Excluded from Taxable Revenue · Owner funding, loans, or tax refunds',
   'Operating Expense': '100% Deductible · General business overhead & shipping',
 };
 
@@ -267,7 +363,50 @@ export function getCategoryDef(category: string): CorporateCategoryDef | undefin
 }
 
 export function getDeductibleRatio(taxFlag: TaxFlag): number {
-  if (taxFlag === 'None') return 0;
+  if (
+    taxFlag === 'None' ||
+    taxFlag === 'Non-Deductible Tax Payment' ||
+    taxFlag === 'Non-Taxable Inflow'
+  ) {
+    return 0;
+  }
   if (taxFlag === 'Business Meals (50%)') return 0.5;
   return 1;
+}
+
+export function isBalanceSheetOrNonTaxableType(txType: TransactionType): boolean {
+  return txType === 'Transfer' || txType === 'Equity' || txType === 'Liability' || txType === 'Refund';
+}
+
+export function canTypeBeTaxDeductible(txType: TransactionType): boolean {
+  return txType === 'Expense' || txType === 'Asset';
+}
+
+export function normalizeTaxFlagForType(
+  txType: TransactionType,
+  requestedFlag: TaxFlag,
+  requestedDeductible: boolean,
+  amountCents?: number,
+): { taxFlag: TaxFlag; isTaxDeductible: boolean } {
+  if (txType === 'Income' || txType === 'Transfer') {
+    return { taxFlag: 'None', isTaxDeductible: false };
+  }
+  if (txType === 'Equity') {
+    const isInflow = amountCents !== undefined ? amountCents > 0 : requestedFlag === 'Non-Taxable Inflow';
+    return { taxFlag: isInflow ? 'Non-Taxable Inflow' : 'None', isTaxDeductible: false };
+  }
+  if (txType === 'Liability') {
+    const isInflow = amountCents !== undefined ? amountCents > 0 : requestedFlag === 'Non-Taxable Inflow';
+    return { taxFlag: isInflow ? 'Non-Taxable Inflow' : 'None', isTaxDeductible: false };
+  }
+  if (txType === 'Refund') {
+    return {
+      taxFlag: requestedFlag === 'Non-Taxable Inflow' ? 'Non-Taxable Inflow' : 'None',
+      isTaxDeductible: false,
+    };
+  }
+  if (requestedFlag === 'Non-Deductible Tax Payment' || requestedFlag === 'Non-Taxable Inflow' || requestedFlag === 'None') {
+    return { taxFlag: requestedFlag, isTaxDeductible: false };
+  }
+  return { taxFlag: requestedFlag, isTaxDeductible: requestedDeductible };
 }

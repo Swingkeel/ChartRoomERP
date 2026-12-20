@@ -1,13 +1,15 @@
 import type {
   CategorizationRule,
+  ConfidenceLevel,
   FinancialAccount,
   ParsedBankRow,
   Project,
+  ReviewStatus,
   TaxFlag,
   Transaction,
   TransactionType,
 } from '../shared/types.ts';
-import { getDeductibleRatio } from './taxCategories.ts';
+import { getDeductibleRatio, normalizeTaxFlagForType } from './taxCategories.ts';
 
 export interface RawBankRow {
   txDate: string;
@@ -441,6 +443,9 @@ interface HeuristicClassification {
   isTaxDeductible: boolean;
   taxFlag: TaxFlag;
   reason: string;
+  confidenceLevel: ConfidenceLevel;
+  reviewStatus: ReviewStatus;
+  confidenceReason: string;
 }
 
 export function classifyByHeuristics(
@@ -462,6 +467,9 @@ export function classifyByHeuristics(
         amountCents < 0
           ? 'Credit card payment outflow (non-expense transfer)'
           : 'Credit card payment credit (non-income transfer)',
+      confidenceLevel: 'medium',
+      reviewStatus: 'ok',
+      confidenceReason: 'Card payment keyword matched — pair with opposite account statement to verify.',
     };
   }
 
@@ -472,27 +480,188 @@ export function classifyByHeuristics(
       isTaxDeductible: false,
       taxFlag: 'None',
       reason: 'Internal inter-account transfer keyword detected',
+      confidenceLevel: 'low',
+      reviewStatus: 'needs_review',
+      confidenceReason: 'Transfer detected without a linked partner — confirm internal transfer vs. owner funding.',
     };
   }
 
+  // 2. Incoming credits (amountCents > 0) — separate non-taxable funding, loans & refunds from revenue!
   if (amountCents > 0) {
-    if (/refund|rebate|cashback|credit\s*adj/i.test(text)) {
+    // 2a. Tax refunds (never taxable gross receipts)
+    if (/(irs|treasury|usatax|franchise\s*tax|state\s*tax|dept\s*of\s*rev|department\s*of\s*revenue).*(refund|treas|credit)|tax\s*refund/i.test(text)) {
+      return {
+        category: 'Tax Refund (Non-Income)',
+        txType: 'Refund',
+        isTaxDeductible: false,
+        taxFlag: 'Non-Taxable Inflow',
+        reason: 'Federal or state tax refund (non-income recovery)',
+        confidenceLevel: 'low',
+        reviewStatus: 'needs_review',
+        confidenceReason: 'Tax refund pattern detected — confirm non-taxable recovery with CPA.',
+      };
+    }
+
+    // 2b. Owner / shareholder loans (Liability, NOT taxable income)
+    if (/(owner|shareholder|member|founder|personal)\s*(loan|advance|note)/i.test(text)) {
+      return {
+        category: 'Owner / Shareholder Loan Proceeds',
+        txType: 'Liability',
+        isTaxDeductible: false,
+        taxFlag: 'Non-Taxable Inflow',
+        reason: 'Owner or shareholder loan proceeds (liability, NOT taxable income)',
+        confidenceLevel: 'low',
+        reviewStatus: 'needs_review',
+        confidenceReason: 'Confirm Owner Loan (Liability to repay) vs. Owner Contribution (Equity).',
+      };
+    }
+
+    // 2c. Bank / SBA loan proceeds (Liability, NOT taxable income)
+    if (/\bsba\b|loan\s*(proceed|advance|disburse)|line\s*of\s*credit|\bloc\b\s*(advance|draw)|note\s*payable|eidl\s*(advance|loan)/i.test(text)) {
+      return {
+        category: 'Bank / SBA Loan Proceeds',
+        txType: 'Liability',
+        isTaxDeductible: false,
+        taxFlag: 'Non-Taxable Inflow',
+        reason: 'Loan or credit-line advance (liability, NOT taxable income)',
+        confidenceLevel: 'low',
+        reviewStatus: 'needs_review',
+        confidenceReason: 'Loan proceeds detected — verify excluded from taxable revenue.',
+      };
+    }
+
+    // 2d. Owner capital contributions / personal funding (Equity, NOT taxable income)
+    if (/(owner|member|shareholder|founder|capital|equity)\s*(contrib|fund|invest|inject|deposit|transfer)|personal\s*(fund|transfer|deposit|account)|capital\s*call|paid[\s-]*in\s*capital/i.test(text)) {
+      return {
+        category: 'Owner Contribution / Capital Funding',
+        txType: 'Equity',
+        isTaxDeductible: false,
+        taxFlag: 'Non-Taxable Inflow',
+        reason: 'Owner capital contribution (after-tax equity, NOT taxable income)',
+        confidenceLevel: 'low',
+        reviewStatus: 'needs_review',
+        confidenceReason: 'Owner funding detected — confirm Equity Contribution vs. Owner Loan.',
+      };
+    }
+
+    // 2e. Vendor refunds / rebates (offset prior expenses instead of inflating revenue)
+    if (/refund|rebate|cashback|credit\s*adj|merchandise\s*return|chargeback\s*rev/i.test(text)) {
+      return {
+        category: 'Vendor Refund / Rebate',
+        txType: 'Refund',
+        isTaxDeductible: false,
+        taxFlag: 'None',
+        reason: 'Vendor refund or rebate (offsets expenses, excluded from revenue)',
+        confidenceLevel: 'medium',
+        reviewStatus: 'ok',
+        confidenceReason: 'Verify this credit offsets a prior business expense rather than new sales.',
+      };
+    }
+
+    // 2f. Bank interest (clear taxable other income)
+    if (/interest\s*(paid|earned|credit)|dividend\s*earned|\bapy\b/i.test(text)) {
       return {
         category: 'Other Income & Interest',
         txType: 'Income',
         isTaxDeductible: false,
         taxFlag: 'None',
-        reason: 'Vendor refund or statement credit',
+        reason: 'Bank interest or dividend income',
+        confidenceLevel: 'medium',
+        reviewStatus: 'ok',
+        confidenceReason: 'Verify against annual Form 1099-INT statement.',
       };
     }
+
+    // 2g. Clear client revenue keywords
+    if (/invoice|milestone|client\s*pay|customer\s*pay|stripe\s*(payout|transfer)|square\s*deposit|shopify\s*payout|paypal\s*transfer|consulting\s*fee|sales\s*receipt/i.test(text)) {
+      return {
+        category: 'Engineering & Product Revenue',
+        txType: 'Income',
+        isTaxDeductible: false,
+        taxFlag: 'None',
+        reason: 'Incoming client or sales payout',
+        confidenceLevel: 'medium',
+        reviewStatus: 'ok',
+        confidenceReason: 'Sales/invoice keyword matched — verify against issued invoices.',
+      };
+    }
+
+    // 2h. Conservative default for ambiguous/generic deposits — ALWAYS alert Needs Review!
     return {
-      category: /consulting|engineering|milestone|invoice|ach|wire|deposit/i.test(text)
-        ? 'Engineering & Product Revenue'
-        : 'Client Payment',
+      category: 'Client Payment',
       txType: 'Income',
       isTaxDeductible: false,
       taxFlag: 'None',
-      reason: 'Incoming credit deposit',
+      reason: 'Ambiguous incoming deposit (defaulted to Client Payment — verify not Owner Funding)',
+      confidenceLevel: 'low',
+      reviewStatus: 'needs_review',
+      confidenceReason: 'Generic deposit — confirm Client Revenue vs. Owner Contribution (Equity) or Loan.',
+    };
+  }
+
+  // 3. Outflows (amountCents < 0) — check equity draws, loans, and taxes BEFORE general opex!
+  if (/(owner|member|shareholder|partner)\s*(draw|distrib)|personal\s*draw/i.test(text)) {
+    return {
+      category: 'Owner Draw / Distribution',
+      txType: 'Equity',
+      isTaxDeductible: false,
+      taxFlag: 'None',
+      reason: 'Owner equity draw or distribution (non-deductible)',
+      confidenceLevel: 'low',
+      reviewStatus: 'needs_review',
+      confidenceReason: 'Confirm non-deductible Owner Draw / Distribution.',
+    };
+  }
+
+  if (/loan\s*interest|loc\s*interest|interest\s*expense|line\s*of\s*credit\s*int/i.test(text)) {
+    return {
+      category: 'Business Loan Interest',
+      txType: 'Expense',
+      isTaxDeductible: true,
+      taxFlag: 'Loan Interest',
+      reason: 'Business loan interest expense (deductible; excludes principal)',
+      confidenceLevel: 'low',
+      reviewStatus: 'needs_review',
+      confidenceReason: 'Verify only the interest portion is recorded here (split principal separately).',
+    };
+  }
+
+  if (/loan\s*(payment|pymt|principal|repay)|\bsba\b\s*(payment|pymt|loan)|note\s*payable/i.test(text)) {
+    return {
+      category: 'Loan Principal Repayment',
+      txType: 'Liability',
+      isTaxDeductible: false,
+      taxFlag: 'None',
+      reason: 'Loan principal repayment (reduces liability; split interest separately)',
+      confidenceLevel: 'low',
+      reviewStatus: 'needs_review',
+      confidenceReason: 'Loan payment detected — confirm principal vs. deductible interest split.',
+    };
+  }
+
+  if (/sales\s*tax|cdtfa|board\s*of\s*equal|state\s*sales\s*use/i.test(text)) {
+    return {
+      category: 'Sales Tax Remittance',
+      txType: 'Expense',
+      isTaxDeductible: false,
+      taxFlag: 'Non-Deductible Tax Payment',
+      reason: 'Pass-through sales tax remittance (non-deductible)',
+      confidenceLevel: 'low',
+      reviewStatus: 'needs_review',
+      confidenceReason: 'Tax remittance detected — verify non-deductible sales tax vs. payroll tax.',
+    };
+  }
+
+  if (/\birs\b|usataxpymt|estimated\s*tax|income\s*tax|franchise\s*tax|ftb\s*tax|dept\s*of\s*revenue/i.test(text) && !/payroll|gusto|adp|paychex|rippling/i.test(text)) {
+    return {
+      category: 'Federal / State Income Tax Payment',
+      txType: 'Expense',
+      isTaxDeductible: false,
+      taxFlag: 'Non-Deductible Tax Payment',
+      reason: 'Income or estimated tax payment (non-deductible)',
+      confidenceLevel: 'low',
+      reviewStatus: 'needs_review',
+      confidenceReason: 'Tax payment detected — confirm income tax (non-deductible) vs. payroll tax.',
     };
   }
 
@@ -510,6 +679,9 @@ export function classifyByHeuristics(
       isTaxDeductible: true,
       taxFlag: 'Website & Cloud Hosting',
       reason: 'Website hosting, domain, or cloud infrastructure provider',
+      confidenceLevel: 'medium',
+      reviewStatus: 'ok',
+      confidenceReason: 'Known hosting/cloud vendor pattern — verify or save rule.',
     };
   }
 
@@ -525,6 +697,9 @@ export function classifyByHeuristics(
       isTaxDeductible: true,
       taxFlag: 'Software & SaaS',
       reason: 'Software, CAD/EDA, or business SaaS subscription',
+      confidenceLevel: 'medium',
+      reviewStatus: 'ok',
+      confidenceReason: 'Known software/SaaS vendor pattern — verify or save rule.',
     };
   }
 
@@ -536,6 +711,9 @@ export function classifyByHeuristics(
       isTaxDeductible: true,
       taxFlag: 'R&D Activity',
       reason: 'Electronics/subsea prototyping vendor pattern (§41 R&D)',
+      confidenceLevel: 'medium',
+      reviewStatus: 'ok',
+      confidenceReason: 'R&D supplier matched — confirm eligible for §41 credit.',
     };
   }
   if (/xometry|protolabs|sendcutsend|machine shop|cnc|anodiz/i.test(text)) {
@@ -545,6 +723,9 @@ export function classifyByHeuristics(
       isTaxDeductible: true,
       taxFlag: 'R&D Activity',
       reason: 'Fabrication and prototyping vendor pattern (§41 R&D)',
+      confidenceLevel: 'medium',
+      reviewStatus: 'ok',
+      confidenceReason: 'Fabrication vendor matched — verify R&D vs. production COGS.',
     };
   }
 
@@ -556,6 +737,9 @@ export function classifyByHeuristics(
       isTaxDeductible: true,
       taxFlag: 'Materials & COGS',
       reason: 'Direct materials & industrial hardware supplier (COGS)',
+      confidenceLevel: 'medium',
+      reviewStatus: 'ok',
+      confidenceReason: 'Industrial supplier matched — confirm COGS vs. R&D.',
     };
   }
 
@@ -567,6 +751,9 @@ export function classifyByHeuristics(
       isTaxDeductible: true,
       taxFlag: 'Contract Labor / 1099',
       reason: 'Outside contractor service (1099-NEC tracked)',
+      confidenceLevel: 'medium',
+      reviewStatus: 'ok',
+      confidenceReason: 'Contractor pattern matched — collect W-9 if >= $600/yr.',
     };
   }
 
@@ -578,6 +765,9 @@ export function classifyByHeuristics(
       isTaxDeductible: true,
       taxFlag: 'Advertising & Marketing',
       reason: 'Digital advertising, print, or marketing campaign',
+      confidenceLevel: 'medium',
+      reviewStatus: 'ok',
+      confidenceReason: 'Marketing/advertising keyword matched.',
     };
   }
 
@@ -589,6 +779,9 @@ export function classifyByHeuristics(
       isTaxDeductible: true,
       taxFlag: 'Legal & Professional',
       reason: 'Legal, CPA, or intellectual property service',
+      confidenceLevel: 'medium',
+      reviewStatus: 'ok',
+      confidenceReason: 'Professional service keyword matched.',
     };
   }
 
@@ -600,6 +793,9 @@ export function classifyByHeuristics(
       isTaxDeductible: true,
       taxFlag: 'Business Insurance',
       reason: 'Commercial liability, E&O, or business insurance premium',
+      confidenceLevel: 'medium',
+      reviewStatus: 'ok',
+      confidenceReason: 'Insurance keyword matched.',
     };
   }
 
@@ -611,6 +807,9 @@ export function classifyByHeuristics(
       isTaxDeductible: true,
       taxFlag: 'Bank & Merchant Fees',
       reason: 'Banking, wire, or payment processing fee',
+      confidenceLevel: 'medium',
+      reviewStatus: 'ok',
+      confidenceReason: 'Bank/merchant fee keyword matched.',
     };
   }
 
@@ -622,17 +821,23 @@ export function classifyByHeuristics(
       isTaxDeductible: true,
       taxFlag: 'Business Meals (50%)',
       reason: 'Business meal detected (50% statutory deduction limit)',
+      confidenceLevel: 'medium',
+      reviewStatus: 'ok',
+      confidenceReason: 'Meal keyword matched — verify business purpose and attendees for 50% deduction.',
     };
   }
 
   // 12. Payroll & Benefits
-  if (/gusto\s*payroll|adp\s*payroll|paychex|rippling|justworks|payroll|eftps|usataxpymt/i.test(text)) {
+  if (/gusto\s*payroll|adp\s*payroll|paychex|rippling|justworks|payroll|eftps/i.test(text)) {
     return {
       category: 'Payroll, Benefits & Employer Taxes',
       txType: 'Expense',
       isTaxDeductible: true,
       taxFlag: 'Payroll & Benefits',
       reason: 'Payroll, employee benefits, or employer tax remittance',
+      confidenceLevel: 'medium',
+      reviewStatus: 'ok',
+      confidenceReason: 'Payroll provider matched.',
     };
   }
 
@@ -644,6 +849,9 @@ export function classifyByHeuristics(
       isTaxDeductible: true,
       taxFlag: 'Travel Expense',
       reason: 'Travel/field deployment keyword detected',
+      confidenceLevel: 'medium',
+      reviewStatus: 'ok',
+      confidenceReason: 'Travel keyword matched — verify business trip.',
     };
   }
 
@@ -655,6 +863,9 @@ export function classifyByHeuristics(
       isTaxDeductible: true,
       taxFlag: 'Vehicle Expense',
       reason: 'Vehicle/fuel/transport keyword detected',
+      confidenceLevel: 'medium',
+      reviewStatus: 'ok',
+      confidenceReason: 'Vehicle/fuel keyword matched.',
     };
   }
 
@@ -666,6 +877,9 @@ export function classifyByHeuristics(
       isTaxDeductible: true,
       taxFlag: 'Facilities & Rent',
       reason: 'Commercial facility lease or storage expense',
+      confidenceLevel: 'medium',
+      reviewStatus: 'ok',
+      confidenceReason: 'Facility/rent keyword matched.',
     };
   }
 
@@ -677,6 +891,9 @@ export function classifyByHeuristics(
       isTaxDeductible: true,
       taxFlag: 'Home Office',
       reason: 'Workshop/home office connectivity or utility keyword detected',
+      confidenceLevel: 'medium',
+      reviewStatus: 'ok',
+      confidenceReason: 'Connectivity/utility keyword matched — verify business share.',
     };
   }
 
@@ -688,17 +905,23 @@ export function classifyByHeuristics(
       isTaxDeductible: true,
       taxFlag: 'Operating Expense',
       reason: 'Freight, shipping, or parcel carrier',
+      confidenceLevel: 'medium',
+      reviewStatus: 'ok',
+      confidenceReason: 'Carrier keyword matched.',
     };
   }
 
-  // 18. Section 179 Capital Equipment
+  // 18. Section 179 Capital Equipment (>= $2,500 safe harbor or lab gear)
   if (absCents >= 250000 || /oscilloscope|chamber|lathe|mill|3d printer|spectrometer|rigol|fluke/i.test(text)) {
     return {
       category: 'Shop & Lab Equipment',
       txType: 'Asset',
       isTaxDeductible: true,
       taxFlag: 'Equipment / Section 179',
-      reason: 'Capital equipment / high-value tooling (>= $2,500 or lab gear)',
+      reason: 'Capital equipment / high-value outflow (>= $2,500 or lab gear)',
+      confidenceLevel: 'low',
+      reviewStatus: 'needs_review',
+      confidenceReason: 'High-value outflow (>= $2,500) — confirm Asset (Section 179) vs. Expense or Owner Draw.',
     };
   }
 
@@ -708,6 +931,9 @@ export function classifyByHeuristics(
     isTaxDeductible: true,
     taxFlag: 'Operating Expense',
     reason: 'Default operating expense classification (review recommended)',
+    confidenceLevel: 'low',
+    reviewStatus: 'needs_review',
+    confidenceReason: 'No vendor pattern or rule matched — assign exact category and create a rule.',
   };
 }
 
@@ -795,6 +1021,9 @@ export function previewBankTransactions(
         matchedTransferId: partner.id,
         matchedTransferSummary: `${partnerAccountName} · ${partner.txDate}`,
         externalFitId: row.externalFitId ?? null,
+        confidenceLevel: 'high',
+        reviewStatus: 'verified',
+        confidenceReason: `Linked with ${partnerAccountName} (${partner.txDate})`,
       };
     }
 
@@ -804,6 +1033,12 @@ export function previewBankTransactions(
     );
 
     if (matchedRule) {
+      const normalized = normalizeTaxFlagForType(
+        matchedRule.txType,
+        matchedRule.taxFlag,
+        matchedRule.isTaxDeductible,
+        row.amountCents,
+      );
       return {
         tempId: `preview_${idx}_${dedupeHash}`,
         txDate: row.txDate,
@@ -812,24 +1047,29 @@ export function previewBankTransactions(
         amountCents: row.amountCents,
         txType: matchedRule.txType,
         category: matchedRule.category,
-        isTaxDeductible:
-          matchedRule.txType === 'Transfer' || matchedRule.txType === 'Income'
-            ? false
-            : matchedRule.isTaxDeductible,
-        taxFlag: matchedRule.txType === 'Transfer' || matchedRule.txType === 'Income' ? 'None' : matchedRule.taxFlag,
+        isTaxDeductible: normalized.isTaxDeductible,
+        taxFlag: normalized.taxFlag,
         isRecurring,
         matchReason: `Matched rule "${matchedRule.normalizedVendor}" (${matchedRule.confidenceHits} prior matches)`,
         matchedRuleId: matchedRule.id,
         isDuplicate,
-        suggestedProjectId: matchedRule.projectId ?? matchedProject?.id ?? null,
+        suggestedProjectId:
+          matchedRule.txType === 'Transfer' || matchedRule.txType === 'Equity' || matchedRule.txType === 'Liability'
+            ? null
+            : matchedRule.projectId ?? matchedProject?.id ?? null,
         matchedTransferId: null,
         matchedTransferSummary: null,
         externalFitId: row.externalFitId ?? null,
+        confidenceLevel: 'high',
+        reviewStatus: 'verified',
+        confidenceReason: `Matched custom rule "${matchedRule.normalizedVendor}"`,
       };
     }
 
-    // Step C: Smart CPA & transfer heuristics
+    // Step C: Smart CPA, equity, loan, refund & transfer heuristics
     const heuristic = classifyByHeuristics(row.rawDescription, vendorName, row.amountCents, row.bankTransactionType);
+    const nonProjectType =
+      heuristic.txType === 'Transfer' || heuristic.txType === 'Equity' || heuristic.txType === 'Liability';
     return {
       tempId: `preview_${idx}_${dedupeHash}`,
       txDate: row.txDate,
@@ -844,10 +1084,13 @@ export function previewBankTransactions(
       matchReason: heuristic.reason,
       matchedRuleId: null,
       isDuplicate,
-      suggestedProjectId: heuristic.txType === 'Transfer' ? null : matchedProject?.id ?? null,
+      suggestedProjectId: nonProjectType ? null : matchedProject?.id ?? null,
       matchedTransferId: null,
       matchedTransferSummary: null,
       externalFitId: row.externalFitId ?? null,
+      confidenceLevel: heuristic.confidenceLevel,
+      reviewStatus: heuristic.reviewStatus,
+      confidenceReason: heuristic.confidenceReason,
     };
   });
 }
@@ -866,6 +1109,6 @@ export function previewRuleMatchCount(
 }
 
 export function effectiveDeductibleCents(tx: Pick<Transaction, 'amountCents' | 'isTaxDeductible' | 'taxFlag' | 'txType'>): number {
-  if (!tx.isTaxDeductible || tx.txType === 'Income' || tx.txType === 'Transfer') return 0;
+  if (!tx.isTaxDeductible || (tx.txType !== 'Expense' && tx.txType !== 'Asset')) return 0;
   return Math.round(Math.abs(tx.amountCents) * getDeductibleRatio(tx.taxFlag));
 }

@@ -196,7 +196,18 @@ export interface Bill {
   taxFlag: string;
 }
 
-export type TransactionType = 'Income' | 'Expense' | 'Asset' | 'Transfer';
+export type TransactionType =
+  | 'Income'
+  | 'Expense'
+  | 'Asset'
+  | 'Transfer'
+  | 'Equity'
+  | 'Liability'
+  | 'Refund';
+
+export type ConfidenceLevel = 'high' | 'medium' | 'low';
+export type ReviewStatus = 'verified' | 'needs_review' | 'ok';
+
 export type TaxFlag =
   | 'None'
   | 'R&D Activity'
@@ -215,6 +226,9 @@ export type TaxFlag =
   | 'Facilities & Rent'
   | 'Home Office'
   | 'Payroll & Benefits'
+  | 'Loan Interest'
+  | 'Non-Deductible Tax Payment'
+  | 'Non-Taxable Inflow'
   | 'Operating Expense';
 
 export type RuleMatchMode = 'contains' | 'startsWith' | 'exact' | 'regex';
@@ -259,6 +273,9 @@ export interface Transaction {
   matchReason: string;
   ruleId?: string | null;
   transferPairId?: string | null;
+  confidenceLevel?: ConfidenceLevel;
+  reviewStatus?: ReviewStatus;
+  confidenceReason?: string;
   status: 'Suggested' | 'Approved' | 'Reconciled';
   dedupeHash?: string;
   createdAt: string;
@@ -303,6 +320,9 @@ export interface ParsedBankRow {
   matchedTransferId?: string | null;
   matchedTransferSummary?: string | null;
   externalFitId?: string | null;
+  confidenceLevel?: ConfidenceLevel;
+  reviewStatus?: ReviewStatus;
+  confidenceReason?: string;
 }
 
 export interface FinancialStatements {
@@ -316,8 +336,13 @@ export interface FinancialStatements {
     marketingExpensesCents: number;
     payrollAndContractorCents: number;
     facilitiesAndOverheadCents: number;
+    loanInterestCents: number;
+    refundOffsetsCents: number;
+    nonDeductibleTaxesCents: number;
     transfersExcludedCents: number;
     transfersExcludedCount: number;
+    nonTaxableInflowsCents: number;
+    nonTaxableInflowsCount: number;
     netIncomeCents: number;
     categoryBreakdown: Array<{ category: string; amountCents: number; type: TransactionType }>;
   };
@@ -327,13 +352,17 @@ export interface FinancialStatements {
     equipmentAssetsCents: number;
     totalAssetsCents: number;
     creditCardAndPayablesCents: number;
+    loansPayableCents: number;
     totalLiabilitiesCents: number;
+    ownerContributionsCents: number;
+    ownerDrawsCents: number;
     ownerEquityCents: number;
   };
   cashFlow: {
     operatingInflowCents: number;
     operatingOutflowCents: number;
     equipmentPurchasesCents: number;
+    financingCashFlowCents: number;
     netCashFlowCents: number;
     monthlyBurnCents: number;
     runwayMonths: number | null;
@@ -348,6 +377,15 @@ export interface FinancialStatements {
     professionalAndInsuranceCents: number;
     travelAndVehicleCents: number;
     homeOfficeCents: number;
+    nonTaxableEquityCents: number;
+    nonTaxableLoansCents: number;
+    taxRefundsCents: number;
+    nonDeductibleTaxesCents: number;
+    ownerDrawsCents: number;
+    loanPrincipalCents: number;
+    refundOffsetsCents: number;
+    needsReviewCount: number;
+    verifyCount: number;
     flaggedCount: number;
     byFlag: Array<{ flag: TaxFlag; amountCents: number; deductibleCents: number; count: number }>;
   };
