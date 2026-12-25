@@ -195,6 +195,14 @@ export const CORPORATE_CATEGORIES: CorporateCategoryDef[] = [
     taxLineHint: 'Bank interest, rebates, or miscellaneous credits',
   },
   {
+    category: 'Non-Taxable Income',
+    defaultTaxFlag: 'Non-Taxable Inflow',
+    defaultTxType: 'Income',
+    isTaxDeductible: false,
+    deductibleRatio: 0,
+    taxLineHint: 'Already-taxed personal item sales (e.g., eBay), reimbursements, or non-taxable inflows',
+  },
+  {
     category: 'Credit Card Payment',
     defaultTaxFlag: 'None',
     defaultTxType: 'Transfer',
@@ -354,7 +362,7 @@ export const TAX_FLAG_DESCRIPTIONS: Record<TaxFlag, string> = {
   'Payroll & Benefits': '100% Deductible · Wages, benefits & payroll taxes',
   'Loan Interest': '100% Deductible · Business loan & LOC interest (excludes principal)',
   'Non-Deductible Tax Payment': 'Non-Deductible · Income tax or pass-through sales tax remittance',
-  'Non-Taxable Inflow': 'Excluded from Taxable Revenue · Owner funding, loans, or tax refunds',
+  'Non-Taxable Inflow': 'Excluded from Taxable Revenue · Owner funding, loans, tax refunds, or non-taxable income (e.g., eBay personal sales)',
   'Operating Expense': '100% Deductible · General business overhead & shipping',
 };
 
@@ -388,8 +396,14 @@ export function normalizeTaxFlagForType(
   requestedDeductible: boolean,
   amountCents?: number,
 ): { taxFlag: TaxFlag; isTaxDeductible: boolean } {
-  if (txType === 'Income' || txType === 'Transfer') {
+  if (txType === 'Transfer') {
     return { taxFlag: 'None', isTaxDeductible: false };
+  }
+  if (txType === 'Income') {
+    return {
+      taxFlag: requestedFlag === 'Non-Taxable Inflow' ? 'Non-Taxable Inflow' : 'None',
+      isTaxDeductible: false,
+    };
   }
   if (txType === 'Equity') {
     const isInflow = amountCents !== undefined ? amountCents > 0 : requestedFlag === 'Non-Taxable Inflow';

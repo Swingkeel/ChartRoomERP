@@ -19,7 +19,8 @@ import {
   type RawBankRow,
 } from './src/lib/bankEngine.ts';
 import { computeFinancialStatements } from './src/lib/financialEngine.ts';
-import type { FinancialAccount, Project, ProjectMilestone, ReleaseState, UserRole } from './src/shared/types.ts';
+import { TRANSACTION_TYPES } from './src/lib/taxCategories.ts';
+import type { FinancialAccount, Project, ProjectMilestone, ReleaseState, TransactionType, UserRole } from './src/shared/types.ts';
 
 dotenv.config();
 
@@ -57,7 +58,7 @@ async function startServer() {
   app.get('/api/v1/schema', (_req, res) => {
     res.json({
       name: 'ChartroomERP Business Operating System API',
-      version: '1.0.0',
+      version: '1.2.0',
       architecture: {
         backbone: 'projects',
         auth: 'Bearer session token (scrypt + HMAC-SHA256)',
@@ -633,7 +634,7 @@ async function startServer() {
   app.post('/api/v1/bank-import/parse', authenticateRequest, requireRoles(['admin', 'finance']), async (req: AuthenticatedRequest, res) => {
     try {
       const { fileName, csvText, fileBase64, accountId, invertSigns } = req.body ?? {};
-      const snapshot = await store.getWorkspaceSnapshot();
+      const snapshot = await store.getBankParseContext();
       let rawRows: RawBankRow[] = [];
       let accountHintLast4: string | null = null;
       let accountHintType: FinancialAccount['accountType'] | null = null;
@@ -792,8 +793,7 @@ async function startServer() {
         res.status(400).json({ error: 'Category is required.' });
         return;
       }
-      const allowedTxTypes = ['Income', 'Expense', 'Asset', 'Transfer', 'Equity', 'Liability', 'Refund'];
-      if (txType !== undefined && !allowedTxTypes.includes(String(txType))) {
+      if (txType !== undefined && !TRANSACTION_TYPES.includes(String(txType) as TransactionType)) {
         res.status(400).json({ error: 'Invalid transaction type.' });
         return;
       }
@@ -824,8 +824,7 @@ async function startServer() {
 
   app.patch('/api/v1/rules/:id', authenticateRequest, requireRoles(['admin', 'finance']), async (req: AuthenticatedRequest, res) => {
     try {
-      const allowedTxTypes = ['Income', 'Expense', 'Asset', 'Transfer', 'Equity', 'Liability', 'Refund'];
-      if (req.body?.txType !== undefined && !allowedTxTypes.includes(String(req.body.txType))) {
+      if (req.body?.txType !== undefined && !TRANSACTION_TYPES.includes(String(req.body.txType) as TransactionType)) {
         res.status(400).json({ error: 'Invalid transaction type.' });
         return;
       }
@@ -857,10 +856,9 @@ async function startServer() {
   app.patch('/api/v1/transactions/:id', authenticateRequest, requireRoles(['admin', 'finance']), async (req: AuthenticatedRequest, res) => {
     try {
       const { category, taxFlag, isTaxDeductible, txType, accountId, projectId, confidenceLevel, reviewStatus, confidenceReason } = req.body ?? {};
-      const allowedTxTypes = ['Income', 'Expense', 'Asset', 'Transfer', 'Equity', 'Liability', 'Refund'];
       const allowedConfidence = ['high', 'medium', 'low'];
       const allowedReview = ['verified', 'needs_review', 'ok'];
-      if (txType !== undefined && !allowedTxTypes.includes(String(txType))) {
+      if (txType !== undefined && !TRANSACTION_TYPES.includes(String(txType) as TransactionType)) {
         res.status(400).json({ error: 'Invalid transaction type.' });
         return;
       }
@@ -934,12 +932,12 @@ async function startServer() {
 
   app.get('/api/v1/financials/summary', authenticateRequest, async (_req: AuthenticatedRequest, res) => {
     try {
-      const snapshot = await store.getWorkspaceSnapshot();
+      const summaryInput = await store.getFinancialSummaryInput();
       const statements = computeFinancialStatements(
-        snapshot.accounts,
-        snapshot.transactions,
-        snapshot.invoices,
-        snapshot.bills,
+        summaryInput.accounts,
+        summaryInput.transactions,
+        summaryInput.invoices,
+        summaryInput.bills,
       );
       res.json(statements);
     } catch {

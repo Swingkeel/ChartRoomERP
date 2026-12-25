@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useMemo } from 'react';
 import { ArrowRight, Plus } from 'lucide-react';
 import { computeFinancialStatements, formatCurrency } from '../lib/financialEngine.ts';
 import type { ModuleId, WorkspaceSnapshot } from '../shared/types.ts';
@@ -18,36 +18,56 @@ export const ExecutiveDashboard: React.FC<ExecutiveDashboardProps> = ({
   onOpenCompany,
   onStartNewProject,
 }) => {
-  const financials = computeFinancialStatements(
-    workspace.accounts,
-    workspace.transactions,
-    workspace.invoices,
-    workspace.bills,
-  );
+  const {
+    financials,
+    activeProjects,
+    openQuotes,
+    openPipelineCents,
+    openOpportunitiesCents,
+    openBills,
+    openBillsCents,
+    upcomingDeadlines,
+    companyNameById,
+    projectById,
+    netHealthy,
+  } = useMemo(() => {
+    const computedFinancials = computeFinancialStatements(
+      workspace.accounts,
+      workspace.transactions,
+      workspace.invoices,
+      workspace.bills,
+    );
+    const active = workspace.projects.filter(
+      (p) => p.status === 'Active' || p.status === 'In Review' || p.status === 'Planning' || p.status === 'Blocked',
+    );
+    const quotes = workspace.quotes.filter((q) => q.status === 'Sent' || q.status === 'Draft');
+    const pipeline = quotes.reduce((sum, q) => sum + q.amountCents, 0);
+    const opportunities = workspace.companies
+      .filter((c) => c.pipelineStage === 'Qualified' || c.pipelineStage === 'Proposal')
+      .reduce((sum, c) => sum + c.annualValueCents, 0);
+    const bills = workspace.bills.filter((b) => b.status !== 'Paid');
+    const billsTotal = bills.reduce((sum, b) => sum + b.amountCents, 0);
+    const deadlines = workspace.milestones.filter((m) => m.status !== 'Completed').slice(0, 5);
+    const companyMap = new Map(workspace.companies.map((c) => [c.id, c.name]));
+    const projectMap = new Map(workspace.projects.map((p) => [p.id, p]));
+    const healthy =
+      computedFinancials.balanceSheet.cashAndCheckingCents > billsTotal &&
+      active.every((p) => p.status !== 'Blocked');
 
-  const activeProjects = workspace.projects.filter(
-    (p) => p.status === 'Active' || p.status === 'In Review' || p.status === 'Planning' || p.status === 'Blocked',
-  );
-  const openQuotes = workspace.quotes.filter((q) => q.status === 'Sent' || q.status === 'Draft');
-  const openPipelineCents = openQuotes.reduce((sum, q) => sum + q.amountCents, 0);
-
-  const openOpportunitiesCents = workspace.companies
-    .filter((c) => c.pipelineStage === 'Qualified' || c.pipelineStage === 'Proposal')
-    .reduce((sum, c) => sum + c.annualValueCents, 0);
-
-  const openBills = workspace.bills.filter((b) => b.status !== 'Paid');
-  const openBillsCents = openBills.reduce((sum, b) => sum + b.amountCents, 0);
-
-  const upcomingDeadlines = workspace.milestones
-    .filter((m) => m.status !== 'Completed')
-    .slice(0, 5);
-
-  const companyNameById = new Map(workspace.companies.map((c) => [c.id, c.name]));
-  const projectById = new Map(workspace.projects.map((p) => [p.id, p]));
-
-  const netHealthy =
-    financials.balanceSheet.cashAndCheckingCents > openBillsCents &&
-    activeProjects.every((p) => p.status !== 'Blocked');
+    return {
+      financials: computedFinancials,
+      activeProjects: active,
+      openQuotes: quotes,
+      openPipelineCents: pipeline,
+      openOpportunitiesCents: opportunities,
+      openBills: bills,
+      openBillsCents: billsTotal,
+      upcomingDeadlines: deadlines,
+      companyNameById: companyMap,
+      projectById: projectMap,
+      netHealthy: healthy,
+    };
+  }, [workspace]);
 
   return (
     <div className="space-y-6">

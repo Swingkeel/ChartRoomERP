@@ -61,6 +61,7 @@ export const DocumentsView: React.FC<DocumentsViewProps> = ({
   const [showRevForm, setShowRevForm] = useState(false);
   const [revNote, setRevNote] = useState('');
   const [revFile, setRevFile] = useState<File | null>(null);
+  const [docError, setDocError] = useState<string | null>(null);
 
   const projectById = useMemo(
     () => new Map(workspace.projects.map((p) => [p.id, p])),
@@ -89,6 +90,7 @@ export const DocumentsView: React.FC<DocumentsViewProps> = ({
     e.preventDefault();
     if (!title.trim()) return;
     setSubmitting(true);
+    setDocError(null);
     try {
       const fileBase64 = selectedFile ? await fileToBase64(selectedFile) : undefined;
       const linkedProj = projectId ? projectById.get(projectId) : null;
@@ -115,6 +117,8 @@ export const DocumentsView: React.FC<DocumentsViewProps> = ({
       setSelectedFile(null);
       setShowNewDoc(false);
       await onRefresh();
+    } catch (err) {
+      setDocError(err instanceof Error ? err.message : 'Unable to register document.');
     } finally {
       setSubmitting(false);
     }
@@ -124,6 +128,7 @@ export const DocumentsView: React.FC<DocumentsViewProps> = ({
     e.preventDefault();
     if (!activeDoc) return;
     setSubmitting(true);
+    setDocError(null);
     try {
       const fileBase64 = revFile ? await fileToBase64(revFile) : undefined;
       await api.addDocumentRevision(activeDoc.id, {
@@ -136,14 +141,21 @@ export const DocumentsView: React.FC<DocumentsViewProps> = ({
       setRevFile(null);
       setShowRevForm(false);
       await onRefresh();
+    } catch (err) {
+      setDocError(err instanceof Error ? err.message : 'Unable to upload revision.');
     } finally {
       setSubmitting(false);
     }
   };
 
   const handleStateChange = async (docId: string, releaseState: ReleaseState) => {
-    await api.updateDocumentReleaseState(docId, releaseState);
-    await onRefresh();
+    setDocError(null);
+    try {
+      await api.updateDocumentReleaseState(docId, releaseState);
+      await onRefresh();
+    } catch (err) {
+      setDocError(err instanceof Error ? err.message : 'Unable to update release state.');
+    }
   };
 
   const latestRevision = activeDoc?.revisions[0] ?? null;
@@ -174,6 +186,22 @@ export const DocumentsView: React.FC<DocumentsViewProps> = ({
           Register Document
         </button>
       </div>
+
+      {docError && (
+        <div
+          role="alert"
+          className="p-3.5 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-xs text-red-700 dark:text-red-300 flex items-center justify-between gap-3"
+        >
+          <span>{docError}</span>
+          <button
+            type="button"
+            onClick={() => setDocError(null)}
+            className="text-red-600 dark:text-red-400 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {showNewDoc && (
         <form

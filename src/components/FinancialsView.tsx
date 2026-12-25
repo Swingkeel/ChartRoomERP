@@ -18,7 +18,6 @@ import {
 } from 'lucide-react';
 import { api } from '../lib/api.ts';
 import { effectiveDeductibleCents, previewRuleMatchCount } from '../lib/bankEngine.ts';
-import { downloadCpaWorkbook } from '../lib/cpaExport.ts';
 import { computeFinancialStatements, formatCurrency } from '../lib/financialEngine.ts';
 import {
   canTypeBeTaxDeductible,
@@ -114,6 +113,14 @@ export const FinancialsView: React.FC<FinancialsViewProps> = ({
     [workspace.transactions],
   );
 
+  const ruleMatchCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const rule of workspace.rules) {
+      counts.set(rule.id, previewRuleMatchCount(rule, workspace.transactions));
+    }
+    return counts;
+  }, [workspace.rules, workspace.transactions]);
+
   const categoryOptions = useMemo(() => {
     const set = new Set(CORPORATE_CATEGORIES.map((c) => c.category));
     workspace.rules.forEach((r) => {
@@ -189,13 +196,22 @@ export const FinancialsView: React.FC<FinancialsViewProps> = ({
     URL.revokeObjectURL(url);
   };
 
-  const handleExportCpaWorkbook = () => {
-    downloadCpaWorkbook(
-      workspace.accounts,
-      workspace.transactions,
-      statements,
-      workspace.workspaceSettings.companyName,
-    );
+  const handleExportCpaWorkbook = async () => {
+    setBusyAction(true);
+    setError(null);
+    try {
+      const { downloadCpaWorkbook } = await import('../lib/cpaExport.ts');
+      downloadCpaWorkbook(
+        workspace.accounts,
+        workspace.transactions,
+        statements,
+        workspace.workspaceSettings.companyName,
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to generate CPA Excel workbook.');
+    } finally {
+      setBusyAction(false);
+    }
   };
 
   const handleInlineCategoryChange = async (tx: Transaction, nextCategory: string) => {
@@ -209,16 +225,20 @@ export const FinancialsView: React.FC<FinancialsViewProps> = ({
       def?.isTaxDeductible ?? tx.isTaxDeductible,
       tx.amountCents,
     );
-    await api.updateTransaction(tx.id, {
-      category: nextCategory,
-      txType: nextType,
-      taxFlag: normalized.taxFlag,
-      isTaxDeductible: normalized.isTaxDeductible,
-      confidenceLevel: 'high',
-      reviewStatus: 'verified',
-      confidenceReason: 'Manually confirmed in ledger',
-    });
-    await onRefresh();
+    try {
+      await api.updateTransaction(tx.id, {
+        category: nextCategory,
+        txType: nextType,
+        taxFlag: normalized.taxFlag,
+        isTaxDeductible: normalized.isTaxDeductible,
+        confidenceLevel: 'high',
+        reviewStatus: 'verified',
+        confidenceReason: 'Manually confirmed in ledger',
+      });
+      await onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to update transaction category.');
+    }
   };
 
   const handleInlineTypeChange = async (tx: Transaction, nextType: TransactionType) => {
@@ -229,16 +249,20 @@ export const FinancialsView: React.FC<FinancialsViewProps> = ({
       tx.isTaxDeductible,
       tx.amountCents,
     );
-    await api.updateTransaction(tx.id, {
-      category: tx.category,
-      txType: nextType,
-      taxFlag: normalized.taxFlag,
-      isTaxDeductible: normalized.isTaxDeductible,
-      confidenceLevel: 'high',
-      reviewStatus: 'verified',
-      confidenceReason: 'Transaction type manually reviewed',
-    });
-    await onRefresh();
+    try {
+      await api.updateTransaction(tx.id, {
+        category: tx.category,
+        txType: nextType,
+        taxFlag: normalized.taxFlag,
+        isTaxDeductible: normalized.isTaxDeductible,
+        confidenceLevel: 'high',
+        reviewStatus: 'verified',
+        confidenceReason: 'Transaction type manually reviewed',
+      });
+      await onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to update transaction type.');
+    }
   };
 
   const handleQuickTaxFlagChange = async (tx: Transaction, nextFlag: TaxFlag) => {
@@ -249,29 +273,37 @@ export const FinancialsView: React.FC<FinancialsViewProps> = ({
       nextFlag !== 'None',
       tx.amountCents,
     );
-    await api.updateTransaction(tx.id, {
-      category: tx.category,
-      txType: tx.txType,
-      taxFlag: normalized.taxFlag,
-      isTaxDeductible: normalized.isTaxDeductible,
-      confidenceLevel: 'high',
-      reviewStatus: 'verified',
-    });
-    await onRefresh();
+    try {
+      await api.updateTransaction(tx.id, {
+        category: tx.category,
+        txType: tx.txType,
+        taxFlag: normalized.taxFlag,
+        isTaxDeductible: normalized.isTaxDeductible,
+        confidenceLevel: 'high',
+        reviewStatus: 'verified',
+      });
+      await onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to update tax classification.');
+    }
   };
 
   const handleVerifyTransaction = async (tx: Transaction) => {
     setError(null);
-    await api.updateTransaction(tx.id, {
-      category: tx.category,
-      txType: tx.txType,
-      taxFlag: tx.taxFlag,
-      isTaxDeductible: tx.isTaxDeductible,
-      confidenceLevel: 'high',
-      reviewStatus: 'verified',
-      confidenceReason: 'Verified by reviewer',
-    });
-    await onRefresh();
+    try {
+      await api.updateTransaction(tx.id, {
+        category: tx.category,
+        txType: tx.txType,
+        taxFlag: tx.taxFlag,
+        isTaxDeductible: tx.isTaxDeductible,
+        confidenceLevel: 'high',
+        reviewStatus: 'verified',
+        confidenceReason: 'Verified by reviewer',
+      });
+      await onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to mark transaction as verified.');
+    }
   };
 
   const handleDeleteSingleTx = async (txId: string) => {
@@ -637,7 +669,7 @@ export const FinancialsView: React.FC<FinancialsViewProps> = ({
                   <>
                     <strong>{statements.pnl.nonTaxableInflowsCount}</strong> non-taxable inflow{' '}
                     {statements.pnl.nonTaxableInflowsCount === 1 ? 'entry' : 'entries'} (
-                    <span className="font-mono tabular-nums">{formatCurrency(statements.pnl.nonTaxableInflowsCents)}</span> owner funding/loans/tax refunds) excluded from revenue.
+                    <span className="font-mono tabular-nums">{formatCurrency(statements.pnl.nonTaxableInflowsCents)}</span> owner funding/loans/non-taxable income/tax refunds) excluded from revenue.
                   </>
                 )}
               </span>
@@ -1457,7 +1489,7 @@ export const FinancialsView: React.FC<FinancialsViewProps> = ({
             ) : (
               workspace.rules.map((rule) => {
                 const scopeAcc = rule.accountId ? accountsById.get(rule.accountId) : null;
-                const matchCount = previewRuleMatchCount(rule, workspace.transactions);
+                const matchCount = ruleMatchCounts.get(rule.id) ?? 0;
                 return (
                   <div key={rule.id} className="px-5 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                     <div className="min-w-0">
@@ -1479,8 +1511,13 @@ export const FinancialsView: React.FC<FinancialsViewProps> = ({
                       <button
                         type="button"
                         onClick={async () => {
-                          await api.toggleRule(rule.id, !rule.isActive);
-                          await onRefresh();
+                          setError(null);
+                          try {
+                            await api.toggleRule(rule.id, !rule.isActive);
+                            await onRefresh();
+                          } catch (err) {
+                            setError(err instanceof Error ? err.message : 'Unable to update rule.');
+                          }
                         }}
                         className={`px-2.5 py-1 rounded-md border text-xs font-medium whitespace-nowrap cursor-pointer ${
                           rule.isActive
@@ -1506,9 +1543,14 @@ export const FinancialsView: React.FC<FinancialsViewProps> = ({
                         <button
                           type="button"
                           onClick={async () => {
-                            await api.deleteRule(rule.id);
-                            setConfirmDeleteRuleId(null);
-                            await onRefresh();
+                            setError(null);
+                            try {
+                              await api.deleteRule(rule.id);
+                              setConfirmDeleteRuleId(null);
+                              await onRefresh();
+                            } catch (err) {
+                              setError(err instanceof Error ? err.message : 'Unable to delete rule.');
+                            }
                           }}
                           className="px-2 py-1 text-xs font-medium text-white bg-red-600 hover:bg-red-700 rounded-md cursor-pointer"
                         >

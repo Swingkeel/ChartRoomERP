@@ -233,6 +233,7 @@ test('classifies owner funding, loans, vendor refunds, tax payments, and flags a
       '2025-06-08,"LOAN INTEREST PAYMENT",-210.00',
       '2025-06-09,"LOAN PRINCIPAL REPAYMENT",-800.00',
       '2025-06-10,"MOBILE CHECK DEPOSIT #1042",5000.00',
+      '2025-06-11,"EBAY COMMERCE INC PAYOUT",325.00',
     ].join('\n'),
   );
 
@@ -272,5 +273,10 @@ test('classifies owner funding, loans, vendor refunds, tax payments, and flags a
   assert.equal(preview[9].confidenceLevel, 'low');
   assert.equal(preview[9].reviewStatus, 'needs_review');
   assert.match(preview[9].confidenceReason ?? '', /owner|loan/i);
+  // eBay resale payout -> conservative default Income + needs_review prompt to switch to Non-Taxable Income
+  assert.equal(preview[10].txType, 'Income');
+  assert.equal(preview[10].confidenceLevel, 'low');
+  assert.equal(preview[10].reviewStatus, 'needs_review');
+  assert.match(preview[10].confidenceReason ?? '', /Non-Taxable Income/i);
 });
 

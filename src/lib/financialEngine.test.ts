@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { computeFinancialStatements, formatCurrency } from './financialEngine.ts';
 import { buildCpaWorkbook } from './cpaExport.ts';
+import { normalizeTaxFlagForType } from './taxCategories.ts';
 import type { Bill, FinancialAccount, Invoice, Transaction } from '../shared/types.ts';
 
 test('computeFinancialStatements aggregates P&L, excludes linked transfers, and computes 50% meals tax deduction', () => {
@@ -348,13 +349,37 @@ test('excludes owner contributions, loans, and tax refunds from taxable revenue,
       status: 'Approved',
       createdAt: '2025-07-07T00:00:00Z',
     },
+    {
+      id: 'tx-ebay-personal',
+      accountId: 'acc-1',
+      txDate: '2025-07-08',
+      rawDescription: 'EBAY COMMERCE INC PAYOUT',
+      vendorName: 'eBay Personal Item',
+      amountCents: 32500, // $325 already-taxed personal sale
+      txType: 'Income',
+      category: 'Non-Taxable Income',
+      isTaxDeductible: false,
+      taxFlag: 'Non-Taxable Inflow',
+      isRecurring: false,
+      matchReason: 'Manual classification',
+      confidenceLevel: 'high',
+      reviewStatus: 'verified',
+      status: 'Approved',
+      createdAt: '2025-07-08T00:00:00Z',
+    },
   ];
 
+  // normalizeTaxFlagForType must preserve Non-Taxable Inflow for Income
+  assert.deepEqual(normalizeTaxFlagForType('Income', 'Non-Taxable Inflow', true, 32500), {
+    taxFlag: 'Non-Taxable Inflow',
+    isTaxDeductible: false,
+  });
+
   const statements = computeFinancialStatements(accounts, transactions, [], []);
-  // Only Acme payment ($10,000) is taxable revenue!
+  // Only Acme payment ($10,000) is taxable revenue! eBay ($325) is excluded.
   assert.equal(statements.pnl.revenueCents, 1000000);
-  assert.equal(statements.pnl.nonTaxableInflowsCents, 4000000);
-  assert.equal(statements.pnl.nonTaxableInflowsCount, 2);
+  assert.equal(statements.pnl.nonTaxableInflowsCents, 4032500);
+  assert.equal(statements.pnl.nonTaxableInflowsCount, 3);
   assert.equal(statements.pnl.refundOffsetsCents, 20000);
   assert.equal(statements.pnl.nonDeductibleTaxesCents, 300000);
   assert.equal(statements.pnl.netIncomeCents, 620000); // $10,000 - ($1,000 - $200) - $3,000 tax paid
@@ -373,5 +398,8 @@ test('excludes owner contributions, loans, and tax refunds from taxable revenue,
     'Non-Taxable & Owner Funds',
     'Full Ledger',
   ]);
+  const nonTaxRows = JSON.stringify(wb.Sheets['Non-Taxable & Owner Funds']);
+  assert.match(nonTaxRows, /Non-Taxable Income/);
+  assert.match(nonTaxRows, /eBay Personal Item/);
 });
 

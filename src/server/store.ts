@@ -104,6 +104,159 @@ function nextRevisionLetter(current: string): string {
   return `${code}1`;
 }
 
+function mapAccountRow(a: Record<string, any>): FinancialAccount {
+  return {
+    id: a.id,
+    name: a.name,
+    accountType: a.account_type,
+    institution: a.institution,
+    last4: a.last4 ?? '',
+    balanceCents: Number(a.balance_cents),
+    updatedAt: new Date(a.updated_at).toISOString(),
+  };
+}
+
+function mapProjectRow(p: Record<string, any>): Project {
+  return {
+    id: p.id,
+    code: p.code,
+    name: p.name,
+    category: p.category,
+    status: p.status,
+    companyId: p.company_id,
+    budgetCents: Number(p.budget_cents),
+    spentCents: Number(p.spent_cents),
+    deadline: p.deadline ? new Date(p.deadline).toISOString().slice(0, 10) : '',
+    leadEngineer: p.lead_engineer,
+    summary: p.summary,
+    notes: p.notes,
+    createdAt: new Date(p.created_at).toISOString(),
+    updatedAt: new Date(p.updated_at).toISOString(),
+  };
+}
+
+function mapInvoiceRow(inv: Record<string, any>): Invoice {
+  return {
+    id: inv.id,
+    invoiceNumber: inv.invoice_number,
+    companyId: inv.company_id,
+    projectId: inv.project_id,
+    amountCents: Number(inv.amount_cents),
+    status: inv.status,
+    issuedDate: new Date(inv.issued_date).toISOString().slice(0, 10),
+    dueDate: new Date(inv.due_date).toISOString().slice(0, 10),
+    paidDate: inv.paid_date ? new Date(inv.paid_date).toISOString().slice(0, 10) : null,
+    notes: inv.notes,
+  };
+}
+
+function mapBillRow(b: Record<string, any>): Bill {
+  return {
+    id: b.id,
+    billNumber: b.bill_number,
+    vendorName: b.vendor_name,
+    projectId: b.project_id,
+    category: b.category,
+    amountCents: Number(b.amount_cents),
+    status: b.status,
+    dueDate: new Date(b.due_date).toISOString().slice(0, 10),
+    paidDate: b.paid_date ? new Date(b.paid_date).toISOString().slice(0, 10) : null,
+    isTaxDeductible: b.is_tax_deductible,
+    taxFlag: b.tax_flag,
+  };
+}
+
+function mapTransactionRow(tx: Record<string, any>): Transaction {
+  return {
+    id: tx.id,
+    importId: tx.import_id,
+    accountId: tx.account_id,
+    projectId: tx.project_id,
+    companyId: tx.company_id,
+    txDate: new Date(tx.tx_date).toISOString().slice(0, 10),
+    rawDescription: tx.raw_description,
+    vendorName: tx.vendor_name,
+    amountCents: Number(tx.amount_cents),
+    txType: tx.tx_type,
+    category: tx.category,
+    isTaxDeductible: tx.is_tax_deductible,
+    taxFlag: tx.tax_flag,
+    isRecurring: tx.is_recurring,
+    matchReason: tx.match_reason,
+    ruleId: tx.rule_id,
+    transferPairId: tx.transfer_pair_id ?? null,
+    confidenceLevel: tx.confidence_level ?? 'high',
+    reviewStatus: tx.review_status ?? 'ok',
+    confidenceReason: tx.confidence_reason ?? '',
+    status: tx.status,
+    dedupeHash: tx.dedupe_hash,
+    createdAt: new Date(tx.created_at).toISOString(),
+  };
+}
+
+function mapRuleRow(r: Record<string, any>): CategorizationRule {
+  return {
+    id: r.id,
+    vendorPattern: r.vendor_pattern,
+    matchMode: r.match_mode ?? 'contains',
+    normalizedVendor: r.normalized_vendor,
+    category: r.category,
+    txType: r.tx_type,
+    isTaxDeductible: r.is_tax_deductible,
+    taxFlag: r.tax_flag,
+    accountId: r.account_id ?? null,
+    direction: r.direction ?? 'any',
+    minAmountCents: r.min_amount_cents != null ? Number(r.min_amount_cents) : null,
+    maxAmountCents: r.max_amount_cents != null ? Number(r.max_amount_cents) : null,
+    projectId: r.project_id ?? null,
+    priority: r.priority ?? 100,
+    confidenceHits: r.confidence_hits,
+    explanation: r.explanation,
+    isActive: r.is_active,
+    createdAt: new Date(r.created_at).toISOString(),
+  };
+}
+
+function mapDocumentRevisionRow(r: Record<string, any>): DocumentRevision {
+  return {
+    id: r.id,
+    documentId: r.document_id,
+    revisionCode: r.revision_code,
+    releaseState: r.release_state,
+    fileName: r.file_name,
+    mimeType: r.mime_type,
+    fileSizeBytes: Number(r.file_size_bytes),
+    sha256Checksum: r.sha256_checksum,
+    storageKey: r.storage_key,
+    previewUrl: r.storage_key.startsWith('/src/')
+      ? r.storage_key
+      : `/api/v1/documents/files/${encodeURIComponent(r.storage_key)}`,
+    changeNote: r.change_note,
+    approvedBy: r.approved_by,
+    approvedAt: r.approved_at ? new Date(r.approved_at).toISOString() : null,
+    uploadedBy: r.uploaded_by,
+    createdAt: new Date(r.created_at).toISOString(),
+  };
+}
+
+function mapDocumentRow(d: Record<string, any>, revisions: DocumentRevision[]): EngineeringDocument {
+  return {
+    id: d.id,
+    docNumber: d.doc_number,
+    title: d.title,
+    docType: d.doc_type,
+    projectId: d.project_id,
+    companyId: d.company_id,
+    currentRevision: d.current_revision,
+    releaseState: d.release_state,
+    tags: d.tags ?? [],
+    description: d.description,
+    revisions,
+    createdAt: new Date(d.created_at).toISOString(),
+    updatedAt: new Date(d.updated_at).toISOString(),
+  };
+}
+
 export class ChartroomStore {
   private pgPool: Pool | null = null;
   private backend: 'postgresql' | 'local-embedded' = 'local-embedded';
@@ -859,23 +1012,7 @@ export class ChartroomStore {
 
       const revsByDoc = new Map<string, DocumentRevision[]>();
       for (const r of revsRes.rows) {
-        const rev: DocumentRevision = {
-          id: r.id,
-          documentId: r.document_id,
-          revisionCode: r.revision_code,
-          releaseState: r.release_state,
-          fileName: r.file_name,
-          mimeType: r.mime_type,
-          fileSizeBytes: Number(r.file_size_bytes),
-          sha256Checksum: r.sha256_checksum,
-          storageKey: r.storage_key,
-          previewUrl: r.storage_key.startsWith('/src/') ? r.storage_key : `/api/v1/documents/files/${encodeURIComponent(r.storage_key)}`,
-          changeNote: r.change_note,
-          approvedBy: r.approved_by,
-          approvedAt: r.approved_at ? new Date(r.approved_at).toISOString() : null,
-          uploadedBy: r.uploaded_by,
-          createdAt: new Date(r.created_at).toISOString(),
-        };
+        const rev = mapDocumentRevisionRow(r);
         const arr = revsByDoc.get(r.document_id) ?? [];
         arr.push(rev);
         revsByDoc.set(r.document_id, arr);
@@ -915,22 +1052,7 @@ export class ChartroomStore {
           occurredAt: new Date(i.occurred_at).toISOString(),
           createdBy: i.created_by,
         })),
-        projects: projectsRes.rows.map((p) => ({
-          id: p.id,
-          code: p.code,
-          name: p.name,
-          category: p.category,
-          status: p.status,
-          companyId: p.company_id,
-          budgetCents: Number(p.budget_cents),
-          spentCents: Number(p.spent_cents),
-          deadline: p.deadline ? new Date(p.deadline).toISOString().slice(0, 10) : '',
-          leadEngineer: p.lead_engineer,
-          summary: p.summary,
-          notes: p.notes,
-          createdAt: new Date(p.created_at).toISOString(),
-          updatedAt: new Date(p.updated_at).toISOString(),
-        })),
+        projects: projectsRes.rows.map(mapProjectRow),
         milestones: milestonesRes.rows.map((m) => ({
           id: m.id,
           projectId: m.project_id,
@@ -961,100 +1083,12 @@ export class ChartroomStore {
           notes: q.notes,
           createdAt: new Date(q.created_at).toISOString(),
         })),
-        documents: docsRes.rows.map((d) => ({
-          id: d.id,
-          docNumber: d.doc_number,
-          title: d.title,
-          docType: d.doc_type,
-          projectId: d.project_id,
-          companyId: d.company_id,
-          currentRevision: d.current_revision,
-          releaseState: d.release_state,
-          tags: d.tags ?? [],
-          description: d.description,
-          revisions: revsByDoc.get(d.id) ?? [],
-          createdAt: new Date(d.created_at).toISOString(),
-          updatedAt: new Date(d.updated_at).toISOString(),
-        })),
-        accounts: accountsRes.rows.map((a) => ({
-          id: a.id,
-          name: a.name,
-          accountType: a.account_type,
-          institution: a.institution,
-          last4: a.last4 ?? '',
-          balanceCents: Number(a.balance_cents),
-          updatedAt: new Date(a.updated_at).toISOString(),
-        })),
-        invoices: invoicesRes.rows.map((inv) => ({
-          id: inv.id,
-          invoiceNumber: inv.invoice_number,
-          companyId: inv.company_id,
-          projectId: inv.project_id,
-          amountCents: Number(inv.amount_cents),
-          status: inv.status,
-          issuedDate: new Date(inv.issued_date).toISOString().slice(0, 10),
-          dueDate: new Date(inv.due_date).toISOString().slice(0, 10),
-          paidDate: inv.paid_date ? new Date(inv.paid_date).toISOString().slice(0, 10) : null,
-          notes: inv.notes,
-        })),
-        bills: billsRes.rows.map((b) => ({
-          id: b.id,
-          billNumber: b.bill_number,
-          vendorName: b.vendor_name,
-          projectId: b.project_id,
-          category: b.category,
-          amountCents: Number(b.amount_cents),
-          status: b.status,
-          dueDate: new Date(b.due_date).toISOString().slice(0, 10),
-          paidDate: b.paid_date ? new Date(b.paid_date).toISOString().slice(0, 10) : null,
-          isTaxDeductible: b.is_tax_deductible,
-          taxFlag: b.tax_flag,
-        })),
-        transactions: txRes.rows.map((tx) => ({
-          id: tx.id,
-          importId: tx.import_id,
-          accountId: tx.account_id,
-          projectId: tx.project_id,
-          companyId: tx.company_id,
-          txDate: new Date(tx.tx_date).toISOString().slice(0, 10),
-          rawDescription: tx.raw_description,
-          vendorName: tx.vendor_name,
-          amountCents: Number(tx.amount_cents),
-          txType: tx.tx_type,
-          category: tx.category,
-          isTaxDeductible: tx.is_tax_deductible,
-          taxFlag: tx.tax_flag,
-          isRecurring: tx.is_recurring,
-          matchReason: tx.match_reason,
-          ruleId: tx.rule_id,
-          transferPairId: tx.transfer_pair_id ?? null,
-          confidenceLevel: tx.confidence_level ?? 'high',
-          reviewStatus: tx.review_status ?? 'ok',
-          confidenceReason: tx.confidence_reason ?? '',
-          status: tx.status,
-          dedupeHash: tx.dedupe_hash,
-          createdAt: new Date(tx.created_at).toISOString(),
-        })),
-        rules: rulesRes.rows.map((r) => ({
-          id: r.id,
-          vendorPattern: r.vendor_pattern,
-          matchMode: r.match_mode ?? 'contains',
-          normalizedVendor: r.normalized_vendor,
-          category: r.category,
-          txType: r.tx_type,
-          isTaxDeductible: r.is_tax_deductible,
-          taxFlag: r.tax_flag,
-          accountId: r.account_id ?? null,
-          direction: r.direction ?? 'any',
-          minAmountCents: r.min_amount_cents != null ? Number(r.min_amount_cents) : null,
-          maxAmountCents: r.max_amount_cents != null ? Number(r.max_amount_cents) : null,
-          projectId: r.project_id ?? null,
-          priority: r.priority ?? 100,
-          confidenceHits: r.confidence_hits,
-          explanation: r.explanation,
-          isActive: r.is_active,
-          createdAt: new Date(r.created_at).toISOString(),
-        })),
+        documents: docsRes.rows.map((d) => mapDocumentRow(d, revsByDoc.get(d.id) ?? [])),
+        accounts: accountsRes.rows.map(mapAccountRow),
+        invoices: invoicesRes.rows.map(mapInvoiceRow),
+        bills: billsRes.rows.map(mapBillRow),
+        transactions: txRes.rows.map(mapTransactionRow),
+        rules: rulesRes.rows.map(mapRuleRow),
         bankImports: importsRes.rows.map((bi) => ({
           id: bi.id,
           fileName: bi.file_name,
@@ -1106,6 +1140,108 @@ export class ChartroomStore {
       auditLogs: data.auditLogs,
       users: data.users.map(({ passwordHash: _ph, ...u }) => u),
       runtimeInfo: this.getRuntimeInfo(),
+    };
+  }
+
+  private async recordPgAudit(
+    executor: { query: Pool['query'] },
+    actorLabel: string,
+    action: string,
+    entityType: string,
+    entityId: string,
+    summary: string,
+  ): Promise<void> {
+    await executor.query(
+      `INSERT INTO audit_logs (actor_label, action, entity_type, entity_id, summary) VALUES ($1, $2, $3, $4, $5)`,
+      [actorLabel, action, entityType, entityId, summary],
+    );
+  }
+
+  private async fetchDocumentWithRevisions(documentId: string): Promise<EngineeringDocument> {
+    const [docRes, revsRes] = await Promise.all([
+      this.pgPool!.query('SELECT * FROM documents WHERE id = $1', [documentId]),
+      this.pgPool!.query('SELECT * FROM document_revisions WHERE document_id = $1 ORDER BY created_at DESC', [documentId]),
+    ]);
+    if (docRes.rows.length === 0) throw new Error('Document not found.');
+    return mapDocumentRow(docRes.rows[0], revsRes.rows.map(mapDocumentRevisionRow));
+  }
+
+  async getBankParseContext(): Promise<{
+    accounts: FinancialAccount[];
+    rules: CategorizationRule[];
+    transactions: Transaction[];
+    projects: Project[];
+  }> {
+    if (this.pgPool) {
+      const [accountsRes, rulesRes, txRes, projectsRes] = await Promise.all([
+        this.pgPool.query('SELECT * FROM financial_accounts ORDER BY account_type, name'),
+        this.pgPool.query('SELECT * FROM categorization_rules ORDER BY priority DESC, confidence_hits DESC'),
+        this.pgPool.query('SELECT * FROM transactions ORDER BY tx_date DESC, created_at DESC'),
+        this.pgPool.query('SELECT * FROM projects ORDER BY updated_at DESC'),
+      ]);
+      return {
+        accounts: accountsRes.rows.map(mapAccountRow),
+        rules: rulesRes.rows.map(mapRuleRow),
+        transactions: txRes.rows.map(mapTransactionRow),
+        projects: projectsRes.rows.map(mapProjectRow),
+      };
+    }
+    const data = await this.readLocalStore();
+    return {
+      accounts: data.accounts,
+      rules: data.rules,
+      transactions: data.transactions,
+      projects: data.projects,
+    };
+  }
+
+  async getFinancialSummaryInput(): Promise<{
+    accounts: FinancialAccount[];
+    transactions: Transaction[];
+    invoices: Invoice[];
+    bills: Bill[];
+  }> {
+    if (this.pgPool) {
+      const [accountsRes, txRes, invoicesRes, billsRes] = await Promise.all([
+        this.pgPool.query('SELECT * FROM financial_accounts ORDER BY account_type, name'),
+        this.pgPool.query('SELECT * FROM transactions ORDER BY tx_date DESC, created_at DESC'),
+        this.pgPool.query('SELECT * FROM invoices ORDER BY issued_date DESC'),
+        this.pgPool.query('SELECT * FROM bills ORDER BY due_date ASC'),
+      ]);
+      return {
+        accounts: accountsRes.rows.map(mapAccountRow),
+        transactions: txRes.rows.map(mapTransactionRow),
+        invoices: invoicesRes.rows.map(mapInvoiceRow),
+        bills: billsRes.rows.map(mapBillRow),
+      };
+    }
+    const data = await this.readLocalStore();
+    return {
+      accounts: data.accounts,
+      transactions: data.transactions,
+      invoices: data.invoices,
+      bills: data.bills,
+    };
+  }
+
+  private async getRulesAndTransactions(): Promise<{
+    rules: CategorizationRule[];
+    transactions: Transaction[];
+  }> {
+    if (this.pgPool) {
+      const [rulesRes, txRes] = await Promise.all([
+        this.pgPool.query('SELECT * FROM categorization_rules ORDER BY priority DESC, confidence_hits DESC'),
+        this.pgPool.query('SELECT * FROM transactions ORDER BY tx_date DESC, created_at DESC'),
+      ]);
+      return {
+        rules: rulesRes.rows.map(mapRuleRow),
+        transactions: txRes.rows.map(mapTransactionRow),
+      };
+    }
+    const data = await this.readLocalStore();
+    return {
+      rules: data.rules,
+      transactions: data.transactions,
     };
   }
 
@@ -1195,17 +1331,14 @@ export class ChartroomStore {
   async createQuote(input: Omit<Quote, 'id' | 'quoteNumber' | 'createdAt'>, actorLabel: string): Promise<Quote> {
     const id = crypto.randomUUID();
     const createdAt = new Date().toISOString();
-    const quoteNumber = `Q-2026-${Math.floor(100 + Math.random() * 899)}`;
+    const quoteNumber = `Q-${new Date().getFullYear()}-${Math.floor(100 + Math.random() * 899)}`;
     if (this.pgPool) {
       await this.pgPool.query(
         `INSERT INTO quotes (id, quote_number, company_id, project_id, title, amount_cents, status, valid_until, notes, created_at)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
         [id, quoteNumber, input.companyId, input.projectId ?? null, input.title, input.amountCents, input.status, input.validUntil || null, input.notes, createdAt],
       );
-      await this.pgPool.query(
-        `INSERT INTO audit_logs (actor_label, action, entity_type, entity_id, summary) VALUES ($1, $2, $3, $4, $5)`,
-        [actorLabel, 'crm.quote_created', 'quote', id, `Created quote ${quoteNumber}: ${input.title}`],
-      );
+      await this.recordPgAudit(this.pgPool, actorLabel, 'crm.quote_created', 'quote', id, `Created quote ${quoteNumber}: ${input.title}`);
       return { ...input, id, quoteNumber, createdAt };
     }
     return this.withLocalMutation((data) => {
@@ -1484,12 +1617,8 @@ export class ChartroomStore {
         `UPDATE documents SET current_revision = $1, release_state = 'Draft', updated_at = $2 WHERE id = $3`,
         [nextRev, now, input.documentId],
       );
-      await this.pgPool.query(
-        `INSERT INTO audit_logs (actor_label, action, entity_type, entity_id, summary) VALUES ($1, $2, $3, $4, $5)`,
-        [input.uploadedBy, 'document.revision_added', 'document', input.documentId, `Created ${doc.doc_number} Rev ${nextRev}`],
-      );
-      const snapshot = await this.getWorkspaceSnapshot();
-      return snapshot.documents.find((d) => d.id === input.documentId)!;
+      await this.recordPgAudit(this.pgPool, input.uploadedBy, 'document.revision_added', 'document', input.documentId, `Created ${doc.doc_number} Rev ${nextRev}`);
+      return this.fetchDocumentWithRevisions(input.documentId);
     }
 
     return this.withLocalMutation((data) => {
@@ -1541,12 +1670,8 @@ export class ChartroomStore {
         `UPDATE document_revisions SET release_state = $1, approved_by = $2, approved_at = $3 WHERE document_id = $4 AND revision_code = $5`,
         [releaseState, releaseState === 'Released' ? actorLabel : null, releaseState === 'Released' ? now : null, documentId, doc.current_revision],
       );
-      await this.pgPool.query(
-        `INSERT INTO audit_logs (actor_label, action, entity_type, entity_id, summary) VALUES ($1, $2, $3, $4, $5)`,
-        [actorLabel, 'document.state_changed', 'document', documentId, `${doc.doc_number} Rev ${doc.current_revision} marked ${releaseState}`],
-      );
-      const snapshot = await this.getWorkspaceSnapshot();
-      return snapshot.documents.find((d) => d.id === documentId)!;
+      await this.recordPgAudit(this.pgPool, actorLabel, 'document.state_changed', 'document', documentId, `${doc.doc_number} Rev ${doc.current_revision} marked ${releaseState}`);
+      return this.fetchDocumentWithRevisions(documentId);
     }
 
     return this.withLocalMutation((data) => {
@@ -2322,13 +2447,13 @@ export class ChartroomStore {
   }
 
   async applyRulesToLedger(actorLabel: string): Promise<{ updatedCount: number }> {
-    const snapshot = await this.getWorkspaceSnapshot();
-    const sortedRules = [...snapshot.rules].sort(
+    const { rules, transactions } = await this.getRulesAndTransactions();
+    const sortedRules = [...rules].sort(
       (a, b) => (b.priority ?? 100) - (a.priority ?? 100) || b.confidenceHits - a.confidenceHits,
     );
 
     const updates: Array<{ tx: Transaction; matched: CategorizationRule }> = [];
-    for (const tx of snapshot.transactions) {
+    for (const tx of transactions) {
       if (tx.txType === 'Transfer' && tx.transferPairId) continue;
       const matched = sortedRules.find((rule) =>
         matchesCategorizationRule(rule, tx.rawDescription, tx.vendorName, tx.amountCents, tx.accountId),

@@ -247,14 +247,24 @@ export const BankImportView: React.FC<BankImportViewProps> = ({
   };
 
   const handleToggleRule = async (ruleId: string, current: boolean) => {
-    await api.toggleRule(ruleId, !current);
-    await onRefresh();
+    setError(null);
+    try {
+      await api.toggleRule(ruleId, !current);
+      await onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update rule.');
+    }
   };
 
   const handleDeleteRule = async (ruleId: string) => {
-    await api.deleteRule(ruleId);
-    setConfirmDeleteRuleId(null);
-    await onRefresh();
+    setError(null);
+    try {
+      await api.deleteRule(ruleId);
+      setConfirmDeleteRuleId(null);
+      await onRefresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to delete rule.');
+    }
   };
 
   const handleReapplyRules = async () => {
@@ -272,6 +282,14 @@ export const BankImportView: React.FC<BankImportViewProps> = ({
       setReapplyingRules(false);
     }
   };
+
+  const ruleMatchCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const rule of workspace.rules) {
+      counts.set(rule.id, previewRuleMatchCount(rule, workspace.transactions));
+    }
+    return counts;
+  }, [workspace.rules, workspace.transactions]);
 
   const categoryOptions = useMemo(() => {
     const names = new Set(CORPORATE_CATEGORIES.map((c) => c.category));
@@ -846,7 +864,7 @@ export const BankImportView: React.FC<BankImportViewProps> = ({
           ) : (
             workspace.rules.map((rule) => {
               const scopeAcc = rule.accountId ? accountsById.get(rule.accountId) : null;
-              const ledgerMatches = previewRuleMatchCount(rule, workspace.transactions);
+              const ledgerMatches = ruleMatchCounts.get(rule.id) ?? 0;
               return (
                 <div key={rule.id} className="px-5 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                   <div className="min-w-0">

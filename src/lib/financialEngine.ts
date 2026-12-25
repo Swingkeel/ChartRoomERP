@@ -116,10 +116,15 @@ export function computeFinancialStatements(
 
     if (tx.txType === 'Income') {
       const amt = Math.abs(tx.amountCents);
-      revenueCents += amt;
-      const existing = categoryMap.get(tx.category) ?? { amountCents: 0, type: 'Income' };
-      existing.amountCents += amt;
-      categoryMap.set(tx.category, existing);
+      if (tx.taxFlag === 'Non-Taxable Inflow' || tx.category.toLowerCase() === 'non-taxable income') {
+        nonTaxableInflowsCents += amt;
+        nonTaxableInflowsCount += 1;
+      } else {
+        revenueCents += amt;
+        const existing = categoryMap.get(tx.category) ?? { amountCents: 0, type: 'Income' };
+        existing.amountCents += amt;
+        categoryMap.set(tx.category, existing);
+      }
     } else if (tx.txType === 'Asset') {
       const amt = Math.abs(tx.amountCents);
       equipmentPurchasesCents += amt;

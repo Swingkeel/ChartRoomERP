@@ -586,7 +586,21 @@ export function classifyByHeuristics(
       };
     }
 
-    // 2h. Conservative default for ambiguous/generic deposits — ALWAYS alert Needs Review!
+    // 2h. Marketplace / resale payouts (e.g., eBay) — conservative Income default with review prompt
+    if (/\b(ebay|mercari|poshmark|offerup|craigslist|depop|reverb|facebook\s*marketplace|fb\s*marketplace)\b/i.test(text)) {
+      return {
+        category: 'Client Payment',
+        txType: 'Income',
+        isTaxDeductible: false,
+        taxFlag: 'None',
+        reason: 'Marketplace resale payout (defaulted to Client Payment — verify taxable vs. personal sale)',
+        confidenceLevel: 'low',
+        reviewStatus: 'needs_review',
+        confidenceReason: 'Marketplace payout — switch to Non-Taxable Income if selling already-taxed personal items.',
+      };
+    }
+
+    // 2i. Conservative default for ambiguous/generic deposits — ALWAYS alert Needs Review!
     return {
       category: 'Client Payment',
       txType: 'Income',
@@ -595,7 +609,7 @@ export function classifyByHeuristics(
       reason: 'Ambiguous incoming deposit (defaulted to Client Payment — verify not Owner Funding)',
       confidenceLevel: 'low',
       reviewStatus: 'needs_review',
-      confidenceReason: 'Generic deposit — confirm Client Revenue vs. Owner Contribution (Equity) or Loan.',
+      confidenceReason: 'Generic deposit — confirm Client Revenue vs. Owner Contribution (Equity), Loan, or Non-Taxable Income.',
     };
   }
 

@@ -46,6 +46,7 @@ export const CrmView: React.FC<CrmViewProps> = ({
   const [contactName, setContactName] = useState('');
   const [contactTitle, setContactTitle] = useState('');
   const [contactEmail, setContactEmail] = useState('');
+  const [crmError, setCrmError] = useState<string | null>(null);
 
   const filteredCompanies = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -66,68 +67,89 @@ export const CrmView: React.FC<CrmViewProps> = ({
   const handleCreateCompany = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!compName.trim()) return;
-    await api.createCompany({
-      name: compName.trim(),
-      industry: compIndustry.trim() || 'Ocean Technology',
-      website: '',
-      pipelineStage: compStage,
-      annualValueCents: Math.round(Number.parseFloat(compValue || '0') * 100),
-      billingAddress: '',
-      notes: '',
-    });
-    setCompName('');
-    setCompIndustry('');
-    setShowNewCompany(false);
-    await onRefresh();
+    setCrmError(null);
+    try {
+      await api.createCompany({
+        name: compName.trim(),
+        industry: compIndustry.trim() || 'Ocean Technology',
+        website: '',
+        pipelineStage: compStage,
+        annualValueCents: Math.round(Number.parseFloat(compValue || '0') * 100),
+        billingAddress: '',
+        notes: '',
+      });
+      setCompName('');
+      setCompIndustry('');
+      setShowNewCompany(false);
+      await onRefresh();
+    } catch (err) {
+      setCrmError(err instanceof Error ? err.message : 'Unable to create customer.');
+    }
   };
 
   const handleLogInteraction = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeCompany || !subject.trim()) return;
-    await api.createInteraction({
-      companyId: activeCompany.id,
-      channel,
-      subject: subject.trim(),
-      body: body.trim(),
-    });
-    setSubject('');
-    setBody('');
-    await onRefresh();
+    setCrmError(null);
+    try {
+      await api.createInteraction({
+        companyId: activeCompany.id,
+        channel,
+        subject: subject.trim(),
+        body: body.trim(),
+      });
+      setSubject('');
+      setBody('');
+      await onRefresh();
+    } catch (err) {
+      setCrmError(err instanceof Error ? err.message : 'Unable to log interaction.');
+    }
   };
 
   const handleCreateQuote = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeCompany || !quoteTitle.trim()) return;
-    await api.createQuote({
-      companyId: activeCompany.id,
-      projectId: quoteProjectId || null,
-      title: quoteTitle.trim(),
-      amountCents: Math.round(Number.parseFloat(quoteAmount || '0') * 100),
-      status: 'Sent',
-      validUntil: '2027-02-01',
-      notes: '',
-    });
-    setQuoteTitle('');
-    setShowNewQuote(false);
-    await onRefresh();
+    setCrmError(null);
+    const defaultValidUntil = new Date(Date.now() + 30 * 86_400_000).toISOString().slice(0, 10);
+    try {
+      await api.createQuote({
+        companyId: activeCompany.id,
+        projectId: quoteProjectId || null,
+        title: quoteTitle.trim(),
+        amountCents: Math.round(Number.parseFloat(quoteAmount || '0') * 100),
+        status: 'Sent',
+        validUntil: defaultValidUntil,
+        notes: '',
+      });
+      setQuoteTitle('');
+      setShowNewQuote(false);
+      await onRefresh();
+    } catch (err) {
+      setCrmError(err instanceof Error ? err.message : 'Unable to create quote.');
+    }
   };
 
   const handleCreateContact = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeCompany || !contactName.trim()) return;
-    await api.createContact({
-      companyId: activeCompany.id,
-      fullName: contactName.trim(),
-      title: contactTitle.trim(),
-      email: contactEmail.trim(),
-      phone: '',
-      isPrimary: false,
-    });
-    setContactName('');
-    setContactTitle('');
-    setContactEmail('');
-    setShowNewContact(false);
-    await onRefresh();
+    setCrmError(null);
+    try {
+      await api.createContact({
+        companyId: activeCompany.id,
+        fullName: contactName.trim(),
+        title: contactTitle.trim(),
+        email: contactEmail.trim(),
+        phone: '',
+        isPrimary: false,
+      });
+      setContactName('');
+      setContactTitle('');
+      setContactEmail('');
+      setShowNewContact(false);
+      await onRefresh();
+    } catch (err) {
+      setCrmError(err instanceof Error ? err.message : 'Unable to create contact.');
+    }
   };
 
   const companyContacts = activeCompany
@@ -169,6 +191,22 @@ export const CrmView: React.FC<CrmViewProps> = ({
           New Customer
         </button>
       </div>
+
+      {crmError && (
+        <div
+          role="alert"
+          className="p-3.5 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 text-xs text-red-700 dark:text-red-300 flex items-center justify-between gap-3"
+        >
+          <span>{crmError}</span>
+          <button
+            type="button"
+            onClick={() => setCrmError(null)}
+            className="text-red-600 dark:text-red-400 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {showNewCompany && (
         <form
